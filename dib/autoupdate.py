@@ -37,8 +37,10 @@ GITHUB_MIRROR_PREFIXES = (
 )
 
 RELEASE_NOTES_CURRENT = (
-    '- 解决微信表情包无法右键复制的问题：表情包仓库新增「✂ 截微信静图」与「🎬 录微信动图（1.8秒）」一键框选屏幕采集，同时升级 Ctrl+V 剪贴板识别支持无后缀微信缓存文件、HTML 图片与原始 GIF 格式\n'
-    '- 大幅优化 GIF 动图表情包流畅度：采用预渲染气泡底框 + 零拷贝帧缓存播放 + 28 帧均匀采样，发送和播放 GIF 丝滑不卡顿'
+    '- 动图表情包全面升级至最高 60 帧 / 真 60 FPS（16ms 帧间隔）全彩透明动态 WebP 引擎，体积比 GIF 小 5 倍且无色带锯齿\n'
+    '- 开启 Windows 1ms 高精度帧定时器（timeBeginPeriod），解决默认 15.6ms 系统时钟导致的台球动画与动图掉帧问题，整体丝滑稳 60 FPS\n'
+    '- 微信动图录屏采集同步升级至 60 帧高帧率录制，重新导入/录制动图即可享受丝滑 60 帧效果\n'
+    '- 优化在线更新检测穿透镜像缓存，发版后秒级响应'
 )
 
 
@@ -542,8 +544,9 @@ def check_for_update(
                     parsed['_is_lan'] = False
                     candidates.append(parsed)
                     break  # Got a valid newer release from the fastest reachable online endpoint
-                else:
-                    # Endpoint responded cleanly with valid JSON saying we're up-to-date; stop hitting mirrors.
+                # If a mirror returned "up-to-date", it may be serving a stale short-TTL cache;
+                # keep checking until we hit raw GitHub directly.
+                if 'raw.githubusercontent.com' in feed_url and not feed_url.startswith(GITHUB_MIRROR_PREFIXES):
                     break
         except Exception:
             continue

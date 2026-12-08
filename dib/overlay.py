@@ -1803,7 +1803,7 @@ class BilliardsOverlay:
             gif_changed = is_gif and (gif_idx != item.get('last_frame_idx', -1))
             if self.bubble_visible[slot] and not animating and not gif_changed and self.bubble_drawn[slot] > 0:
                 continue
-            if self.bubble_visible[slot] and animating and now - self.bubble_drawn[slot] < 1 / 50:
+            if self.bubble_visible[slot] and animating and not gif_changed and now - self.bubble_drawn[slot] < 1 / 60:
                 continue
 
             if age < pop_dur:

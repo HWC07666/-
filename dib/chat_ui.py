@@ -66,8 +66,8 @@ class AnimatedImageLabel(tk.Label):
     def _schedule(self):
         if not self._raw_frames or len(self._raw_frames) <= 1:
             return
-        dur = self._durations[self._index] if self._index < len(self._durations) else 95
-        self._job = self.after(max(55, dur), self._next_frame)
+        dur = self._durations[self._index] if self._index < len(self._durations) else 33
+        self._job = self.after(max(16, dur), self._next_frame)
 
     def _next_frame(self):
         self._job = None
@@ -127,7 +127,7 @@ class ScreenStickerSnipper:
         banner_x = (ml + mr) // 2 - self.vx
         banner_y = mt + 36 - self.vy
         tip = (
-            '🎬 拖动鼠标框选正在播放的【微信动图表情】（松手后自动录制 1.8 秒动图） · Esc / 右键取消'
+            '🎬 拖动鼠标框选正在播放的【微信动图表情】（松手后自动录制 2 秒高帧率动图） · Esc / 右键取消'
             if self.mode == 'gif'
             else '✂ 拖动鼠标框选任意【微信/屏幕表情】松手即采集 · Esc / 右键取消'
         )
@@ -217,14 +217,14 @@ class ScreenStickerSnipper:
             self.on_done('static', img)
 
     def _start_gif_record(self, sx0: int, sy0: int, sx1: int, sy1: int):
-        """Record ~18 frames over ~1.8 seconds with a lightweight non-obstructing status pill."""
+        """Record up to 60 smooth frames over ~2.0 seconds with a lightweight non-obstructing status pill."""
         rec = tk.Toplevel(self.root)
         rec.overrideredirect(True)
         rec.attributes('-topmost', True)
         rec.configure(bg=GOLD)
         inner = tk.Frame(rec, bg=BG, padx=10, pady=5)
         inner.pack(padx=2, pady=2)
-        lbl_var = tk.StringVar(rec, value='🎬 正在录制微信动图… 0.0 / 1.8 秒（请保持表情不动）')
+        lbl_var = tk.StringVar(rec, value='🎬 正在录制高帧率动图… 0.0 / 2.0 秒（请保持表情不动）')
         tk.Label(inner, textvariable=lbl_var, font=(FONT, 9, 'bold'), fg=GOLD, bg=BG).pack()
         rec.update_idletasks()
         rw, rh = rec.winfo_reqwidth(), rec.winfo_reqheight()
@@ -236,8 +236,8 @@ class ScreenStickerSnipper:
 
         frames: list[Image.Image] = []
         durations: list[int] = []
-        total_frames = 18
-        interval_ms = 100
+        total_frames = 60
+        interval_ms = 33
         started = time.perf_counter()
         last_ts = [started]
 
@@ -253,13 +253,13 @@ class ScreenStickerSnipper:
                     self.on_error(f'录屏动图失败：{exc}')
                 return
             if frames:
-                durations.append(max(55, min(260, round((now - last_ts[0]) * 1000))))
+                durations.append(max(16, min(260, round((now - last_ts[0]) * 1000))))
             last_ts[0] = now
             frames.append(fr)
             elapsed = now - started
-            if rec.winfo_exists():
-                lbl_var.set(f'🎬 正在录制动图… {min(1.8, elapsed):.1f} / 1.8 秒 ({idx + 1}/{total_frames})')
-            if idx + 1 < total_frames:
+            if rec.winfo_exists() and (idx % 3 == 0 or idx + 1 == total_frames):
+                lbl_var.set(f'🎬 正在录制动图… {min(2.0, elapsed):.1f} / 2.0 秒 ({idx + 1}/{total_frames})')
+            if idx + 1 < total_frames and elapsed < 2.2:
                 self.root.after(interval_ms, lambda: tick(idx + 1))
             else:
                 durations.append(interval_ms)
@@ -375,8 +375,9 @@ class StickerPickerDialog:
             lbl = AnimatedImageLabel(cell, item.b64, max_size=66, bg_hex=BG, cursor='hand2')
             lbl.pack(expand=True)
 
-            tag_text = 'GIF' if item.fmt == 'gif' else (item.label[:6] if item.label else '自定义')
-            tag_fg = GOLD if item.fmt == 'gif' else MUTED
+            is_anim = (len(lbl._raw_frames) > 1) or (item.fmt == 'gif')
+            tag_text = '动图' if is_anim else (item.label[:6] if item.label else '自定义')
+            tag_fg = GOLD if is_anim else MUTED
             sub = tk.Label(cell, text=tag_text, font=(FONT, 7), fg=tag_fg, bg=BG, cursor='hand2')
             sub.pack()
 
@@ -452,7 +453,7 @@ class StickerPickerDialog:
                     frames, durations = payload
                     item, is_new = self.store.add_frames(frames, durations, label='录屏动图')
                 if is_new:
-                    tag = '动图 GIF' if item.fmt == 'gif' else '静态表情'
+                    tag = '高帧率动图' if (kind == 'gif' and item.fmt in ('gif', 'webp')) else '静态表情'
                     self.hint_var.set(f'🎉 成功采集{tag}！点击即可发送到牌桌')
                     self.hint_lbl.configure(fg=SELF_COLOR)
                 else:

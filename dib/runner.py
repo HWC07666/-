@@ -1,6 +1,7 @@
 """Animation thread that drives the layered windows outside Tk's event loop."""
 from __future__ import annotations
 
+import ctypes
 import threading
 import time
 from collections import deque
@@ -63,6 +64,12 @@ class BilliardsRunner:
             self._run_with_dpi()
 
     def _run_with_dpi(self):
+        timer_set = False
+        try:
+            ctypes.windll.winmm.timeBeginPeriod(1)
+            timer_set = True
+        except Exception:
+            pass
         try:
             # Tk may change the UI thread DPI context; match native desktop coordinates.
             self.overlay.prepare()
@@ -85,6 +92,11 @@ class BilliardsRunner:
         except Exception as exc:  # surfaced to the Tk thread through .error
             self.error = exc
         finally:
+            if timer_set:
+                try:
+                    ctypes.windll.winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
             try:
                 self.overlay.close()
             except Exception as exc:

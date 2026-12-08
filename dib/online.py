@@ -414,7 +414,7 @@ class OnlineSession:
         return self.send({'type': 'danmaku', 'text': cleaned})
 
     def send_sticker(self, sticker_id: str, fmt: str, b64: str) -> bool:
-        if not sticker_id or not b64 or len(b64) > 270000:
+        if not sticker_id or not b64 or len(b64) > 400000:
             return False
         if self.role == 'host':
             self._dispatch_sticker('host', sticker_id, fmt, b64)
@@ -681,7 +681,7 @@ class OnlineSession:
             sid = str(msg.get('sticker_id') or '').strip()[:32]
             fmt = str(msg.get('fmt') or 'png').strip()[:8]
             b64 = str(msg.get('b64') or '')
-            if sid and b64 and len(b64) <= 270000:
+            if sid and b64 and len(b64) <= 400000:
                 self._dispatch_sticker(cid, sid, fmt, b64)
             return
         if kind == 'gift':

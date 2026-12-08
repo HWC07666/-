@@ -76,10 +76,10 @@ class MoyuStickersAndFxTests(unittest.TestCase):
             _, added_dup = store.add_encoded(sid, fmt, b64)
             self.assertFalse(added_dup)
 
-            # Animated GIF sticker preserves multiple frames!
+            # Animated sticker preserves multiple frames (Animated WebP / GIF)!
             gif_img = _make_animated_gif_image()
             gsid, gfmt, gb64 = encode_sticker_image(gif_img)
-            self.assertEqual(gfmt, 'gif')
+            self.assertIn(gfmt, ('webp', 'gif'))
             frames, durs = decode_sticker_frames(gb64, max_size=80)
             self.assertGreaterEqual(len(frames), 2)
             self.assertEqual(len(frames), len(durs))
@@ -245,10 +245,10 @@ class MoyuStickersAndFxTests(unittest.TestCase):
             res = _try_encode_path(noext)
             self.assertIsNotNone(res)
             sid, fmt, b64 = res
-            self.assertEqual(fmt, 'gif')
+            self.assertIn(fmt, ('webp', 'gif'))
             frames, durs = decode_sticker_frames(b64, max_size=110)
             self.assertEqual(len(frames), 3)
-            self.assertTrue(all(45 <= d <= 260 for d in durs))
+            self.assertTrue(all(16 <= d <= 260 for d in durs))
 
             # 2) HTML Format <img src="file:///..."> extraction
             uri_path = str(noext).replace('\\', '/')
@@ -257,18 +257,23 @@ class MoyuStickersAndFxTests(unittest.TestCase):
             self.assertEqual(len(extracted), 1)
             self.assertEqual(extracted[0], noext)
 
-            # 3) Screen-recorded frames -> animated GIF when moving, static when still
-            _, rec_fmt, _ = encode_sticker_frames([f1, f2, f3], [100, 100, 100])
-            self.assertEqual(rec_fmt, 'gif')
-            _, still_fmt, _ = encode_sticker_frames([f1, f1.copy(), f1.copy()], [100, 100, 100])
-            self.assertNotEqual(still_fmt, 'gif')
+            # 3) Screen-recorded 60-frame 60 FPS animation -> preserves 60 frames & 16-20ms timing!
+            seq60 = [Image.new('RGBA', (80, 80), ((i * 7) % 255, (i * 13) % 255, 160, 255)) for i in range(60)]
+            _, rec_fmt, rec_b64 = encode_sticker_frames(seq60, [17] * 60)
+            self.assertIn(rec_fmt, ('webp', 'gif'))
+            dec60, durs60 = decode_sticker_frames(rec_b64, max_size=110)
+            self.assertEqual(len(dec60), 60)
+            self.assertTrue(all(16 <= d <= 25 for d in durs60))
+            _, still_fmt, still_b64 = encode_sticker_frames([f1, f1.copy(), f1.copy()], [33, 33, 33])
+            still_dec, _ = decode_sticker_frames(still_b64, max_size=110)
+            self.assertEqual(len(still_dec), 1)
 
             # 4) StickerStore add_image & add_frames + pre-rendered bubble shell fast composition
             store = StickerStore(tmp_dir / 'store')
             it_img, added1 = store.add_image(f1, label='微信静图')
-            it_gif, added2 = store.add_frames([f1, f2, f3], [90, 90, 90], label='微信动图')
+            it_gif, added2 = store.add_frames([f1, f2, f3], [33, 33, 33], label='微信动图')
             self.assertTrue(added1 and added2)
-            self.assertEqual(it_gif.fmt, 'gif')
+            self.assertIn(it_gif.fmt, ('webp', 'gif'))
 
             shell = sticker_bubble_shell('摸鱼大王', frames[0].width, frames[0].height, (92, 214, 160), direction='up')
             composed0, tx0, ty0 = compose_sticker_bubble(shell, frames[0])

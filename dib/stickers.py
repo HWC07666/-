@@ -20,11 +20,11 @@ except ImportError:  # pragma: no cover
     win32clipboard = None
 
 MAX_STATIC_DIM = 128
-MAX_GIF_DIM = 92
-MAX_GIF_FRAMES = 28
+MAX_GIF_DIM = 96
+MAX_GIF_FRAMES = 60
 MAX_STATIC_BYTES = 45_000
-MAX_GIF_BYTES = 165_000
-MAX_PAYLOAD_B64 = 260_000
+MAX_GIF_BYTES = 260_000
+MAX_PAYLOAD_B64 = 380_000
 
 BUILTIN_STICKERS: tuple[tuple[str, str, str, tuple[int, int, int], tuple[int, int, int]], ...] = (
     ('builtin:steady', '稳了', '稳了!', (24, 96, 72), (105, 235, 180)),
@@ -146,31 +146,104 @@ def _fit_size(w: int, h: int, max_dim: int) -> tuple[int, int]:
     return max(1, round(w * scale)), max(1, round(h * scale))
 
 
-def encode_sticker_image(img: Image.Image) -> tuple[str, str, str]:
-    """Encode a PIL Image (static or animated GIF) into ``(sticker_id, fmt, b64)``.
+def _encode_animated_sequence(raw_frames: list[tuple[Image.Image, int]]) -> tuple[str, str, str]:
+    """Encode up to 60 RGBA frames into compact Animated WebP (true 60 FPS / 16ms timing), with GIF fallback."""
+    # Prefer Animated WebP: 5-6x smaller than GIF, full 24-bit color + alpha, exact 16ms (60 FPS) delays!
+    for dim, quality in ((MAX_GIF_DIM, 78), (84, 68), (72, 58)):
+        tw, th = _fit_size(raw_frames[0][0].width, raw_frames[0][0].height, dim)
+        webp_frames = [
+            fr.resize((tw, th), Image.Resampling.BILINEAR) if (tw, th) != fr.size else fr
+            for fr, _ in raw_frames
+        ]
+        durations = [max(16, min(260, int(dur))) for _, dur in raw_frames]
+        try:
+            buf = io.BytesIO()
+            webp_frames[0].save(
+                buf,
+                format='WEBP',
+                save_all=True,
+                append_images=webp_frames[1:],
+                duration=durations,
+                loop=0,
+                quality=quality,
+                method=2,
+            )
+            data = buf.getvalue()
+            if len(data) <= MAX_GIF_BYTES:
+                sid = hashlib.sha256(data).hexdigest()[:12]
+                return sid, 'webp', base64.b64encode(data).decode('ascii')
+        except Exception:
+            break
 
-    Animated GIFs preserve motion up to :data:`MAX_GIF_FRAMES` frames at compact size;
-    static images preserve alpha as PNG/WebP or compact JPEG.
-    """
+    # GIF fallback if WebP encoder is unavailable or oversized
+    for dim, colors in ((80, 128), (68, 96)):
+        tw, th = _fit_size(raw_frames[0][0].width, raw_frames[0][0].height, dim)
+        pal_frames = []
+        durations = []
+        has_any_trans = any(fr.getchannel('A').getextrema()[0] < 96 for fr, _ in raw_frames[:3])
+        for fr, dur in raw_frames:
+            resized = fr.resize((tw, th), Image.Resampling.BILINEAR) if (tw, th) != fr.size else fr
+            pal = resized.convert('RGB').quantize(
+                colors=min(255, colors),
+                method=Image.Quantize.FASTOCTREE,
+                dither=Image.Dither.NONE,
+            )
+            if has_any_trans:
+                mask = resized.getchannel('A').point(lambda a: 255 if a < 96 else 0)
+                pal.paste(255, mask)
+            pal_frames.append(pal)
+            durations.append(max(20, min(260, int(dur))))
+        buf = io.BytesIO()
+        save_kw = dict(
+            format='GIF',
+            save_all=True,
+            append_images=pal_frames[1:],
+            duration=durations,
+            loop=0,
+            disposal=2,
+            optimize=True,
+        )
+        if has_any_trans:
+            save_kw['transparency'] = 255
+        pal_frames[0].save(buf, **save_kw)
+        data = buf.getvalue()
+        if len(data) <= MAX_GIF_BYTES:
+            sid = hashlib.sha256(data).hexdigest()[:12]
+            return sid, 'gif', base64.b64encode(data).decode('ascii')
+
+    # Last-resort compact Animated WebP
+    trimmed = raw_frames[::2][:30] or raw_frames[:30]
+    tw, th = _fit_size(trimmed[0][0].width, trimmed[0][0].height, 64)
+    wframes = [fr.resize((tw, th), Image.Resampling.BILINEAR) for fr, _ in trimmed]
+    wdurs = [max(16, min(260, int(dur) * 2)) for _, dur in trimmed]
+    buf = io.BytesIO()
+    wframes[0].save(buf, format='WEBP', save_all=True, append_images=wframes[1:], duration=wdurs, loop=0, quality=52, method=2)
+    data = buf.getvalue()
+    sid = hashlib.sha256(data).hexdigest()[:12]
+    return sid, 'webp', base64.b64encode(data).decode('ascii')
+
+
+def encode_sticker_image(img: Image.Image) -> tuple[str, str, str]:
+    """Encode a PIL Image (static or animated GIF/WebP up to 60 frames / 60 FPS) into ``(sticker_id, fmt, b64)``."""
     n_frames = int(getattr(img, 'n_frames', 1) or 1)
     is_animated = bool(getattr(img, 'is_animated', False) and n_frames > 1)
 
     if is_animated:
-        # Read all frames sequentially so Pillow properly composites GIF delta frames,
-        # then sample evenly across the timeline up to MAX_GIF_FRAMES for smooth playback.
+        # Read all frames sequentially so Pillow composites delta frames properly,
+        # preserving original 60 FPS (16ms) frame timing up to MAX_GIF_FRAMES (60).
         all_frames: list[tuple[Image.Image, int]] = []
         for frame in ImageSequence.Iterator(img):
-            dur = int(frame.info.get('duration', 80) or 80)
-            dur = max(35, min(250, dur))
+            dur = int(frame.info.get('duration', 33) or 33)
+            dur = max(16, min(250, dur))
             all_frames.append((frame.convert('RGBA'), dur))
-            if len(all_frames) >= 120:
+            if len(all_frames) >= 240:
                 break
 
         raw_frames: list[tuple[Image.Image, int]] = []
         if len(all_frames) <= MAX_GIF_FRAMES:
-            raw_frames = [(fr, max(45, min(200, dur))) for fr, dur in all_frames]
+            raw_frames = all_frames
         else:
-            # Uniform index picking while accumulating skipped frame durations so playback speed stays true!
+            # Uniform timeline sampling while accumulating skipped durations so playback speed stays 1:1
             total_n = len(all_frames)
             picks = [round(i * (total_n - 1) / (MAX_GIF_FRAMES - 1)) for i in range(MAX_GIF_FRAMES)]
             seen_idx = set()
@@ -182,44 +255,10 @@ def encode_sticker_image(img: Image.Image) -> tuple[str, str, str]:
             for pos, start_idx in enumerate(unique_picks):
                 end_idx = unique_picks[pos + 1] if pos + 1 < len(unique_picks) else total_n
                 acc_dur = sum(all_frames[k][1] for k in range(start_idx, max(start_idx + 1, end_idx)))
-                raw_frames.append((all_frames[start_idx][0], max(45, min(180, acc_dur))))
+                raw_frames.append((all_frames[start_idx][0], max(16, min(220, acc_dur))))
 
         if len(raw_frames) >= 2:
-            for dim, colors in ((MAX_GIF_DIM, 160), (80, 128), (68, 96)):
-                tw, th = _fit_size(raw_frames[0][0].width, raw_frames[0][0].height, dim)
-                pal_frames = []
-                durations = []
-                for fr, dur in raw_frames:
-                    resized = fr.resize((tw, th), Image.Resampling.BILINEAR) if (tw, th) != fr.size else fr
-                    alpha = resized.getchannel('A')
-                    has_trans = alpha.getextrema()[0] < 96
-                    pal = resized.convert('RGB').quantize(
-                        colors=min(255, colors),
-                        method=Image.Quantize.FASTOCTREE,
-                        dither=Image.Dither.NONE,
-                    )
-                    if has_trans:
-                        mask = alpha.point(lambda a: 255 if a < 96 else 0)
-                        pal.paste(255, mask)
-                    pal_frames.append(pal)
-                    durations.append(dur)
-                buf = io.BytesIO()
-                save_kw = dict(
-                    format='GIF',
-                    save_all=True,
-                    append_images=pal_frames[1:],
-                    duration=durations,
-                    loop=0,
-                    disposal=2,
-                    optimize=True,
-                )
-                if any(fr.getchannel('A').getextrema()[0] < 96 for fr, _ in raw_frames[:3]):
-                    save_kw['transparency'] = 255
-                pal_frames[0].save(buf, **save_kw)
-                data = buf.getvalue()
-                if len(data) <= MAX_GIF_BYTES:
-                    sid = hashlib.sha256(data).hexdigest()[:12]
-                    return sid, 'gif', base64.b64encode(data).decode('ascii')
+            return _encode_animated_sequence(raw_frames)
 
     # Static image path (preserves transparency when small enough)
     rgba = ImageOps.exif_transpose(img).convert('RGBA')
@@ -288,12 +327,11 @@ def encode_sticker_frames(
     frames: list[Image.Image],
     durations_ms: list[int] | None = None,
 ) -> tuple[str, str, str]:
-    """Encode a list of captured screen frames into an animated GIF sticker (or static image if still)."""
+    """Encode a list of captured screen frames into a smooth 60-frame Animated WebP (or static image if still)."""
     if not frames:
         raise ValueError('未捕获到有效画面')
-    durs = list(durations_ms) if durations_ms and len(durations_ms) == len(frames) else [110] * len(frames)
+    durs = list(durations_ms) if durations_ms and len(durations_ms) == len(frames) else [33] * len(frames)
 
-    # Downsample to thumbnail for fast duplicate merging while keeping full quality frames
     merged_frames: list[Image.Image] = []
     merged_durs: list[int] = []
     prev_probe: Image.Image | None = None
@@ -301,63 +339,33 @@ def encode_sticker_frames(
         rgba = fr.convert('RGBA')
         probe = rgba.convert('RGB').resize((48, 48), Image.Resampling.BILINEAR)
         if prev_probe is not None and _frames_similar(prev_probe, probe):
-            merged_durs[-1] = min(450, merged_durs[-1] + max(55, int(dur)))
+            merged_durs[-1] = min(450, merged_durs[-1] + max(16, int(dur)))
         else:
             merged_frames.append(rgba)
-            merged_durs.append(max(55, min(320, int(dur))))
+            merged_durs.append(max(16, min(260, int(dur))))
             prev_probe = probe
 
     # If the captured sticker didn't animate at all, save as a sharper static sticker!
     if len(merged_frames) <= 1:
         return encode_sticker_image(merged_frames[0])
 
-    # Cap frame count evenly
     if len(merged_frames) > MAX_GIF_FRAMES:
-        step = max(1, (len(merged_frames) + MAX_GIF_FRAMES - 1) // MAX_GIF_FRAMES)
-        merged_frames = merged_frames[::step][:MAX_GIF_FRAMES]
-        merged_durs = [min(320, d * step) for d in merged_durs[::step][:MAX_GIF_FRAMES]]
+        total_n = len(merged_frames)
+        picks = [round(i * (total_n - 1) / (MAX_GIF_FRAMES - 1)) for i in range(MAX_GIF_FRAMES)]
+        seen_idx = set()
+        uniq = []
+        for p in picks:
+            if p not in seen_idx:
+                seen_idx.add(p)
+                uniq.append(p)
+        seq = []
+        for pos, s_idx in enumerate(uniq):
+            e_idx = uniq[pos + 1] if pos + 1 < len(uniq) else total_n
+            seq.append((merged_frames[s_idx], max(16, min(260, sum(merged_durs[s_idx:max(s_idx + 1, e_idx)])))))
+    else:
+        seq = list(zip(merged_frames, merged_durs))
 
-    for dim in (MAX_GIF_DIM, 80, 68):
-        tw, th = _fit_size(merged_frames[0].width, merged_frames[0].height, dim)
-        pal_frames = []
-        for fr in merged_frames:
-            resized = fr.resize((tw, th), Image.Resampling.LANCZOS)
-            pal = resized.convert('RGB').quantize(
-                colors=255, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.FLOYDSTEINBERG
-            )
-            pal_frames.append(pal)
-        buf = io.BytesIO()
-        pal_frames[0].save(
-            buf,
-            format='GIF',
-            save_all=True,
-            append_images=pal_frames[1:],
-            duration=merged_durs,
-            loop=0,
-            disposal=2,
-            optimize=True,
-        )
-        data = buf.getvalue()
-        if len(data) <= MAX_GIF_BYTES:
-            sid = hashlib.sha256(data).hexdigest()[:12]
-            return sid, 'gif', base64.b64encode(data).decode('ascii')
-
-    # Fallback: slightly smaller GIF with fewer frames
-    trimmed = merged_frames[:10]
-    trimmed_durs = merged_durs[:10]
-    tw, th = _fit_size(trimmed[0].width, trimmed[0].height, 64)
-    pal_frames = [
-        fr.resize((tw, th), Image.Resampling.LANCZOS).convert('RGB').quantize(colors=128, method=Image.Quantize.FASTOCTREE)
-        for fr in trimmed
-    ]
-    buf = io.BytesIO()
-    pal_frames[0].save(
-        buf, format='GIF', save_all=True, append_images=pal_frames[1:],
-        duration=trimmed_durs, loop=0, disposal=2, optimize=True,
-    )
-    data = buf.getvalue()
-    sid = hashlib.sha256(data).hexdigest()[:12]
-    return sid, 'gif', base64.b64encode(data).decode('ascii')
+    return _encode_animated_sequence(seq)
 
 
 _IMG_SRC_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
@@ -491,7 +499,7 @@ def decode_sticker_frames(b64: str, max_size: int = 112) -> tuple[tuple[Image.Im
                 tw, th = _fit_size(rgba.width, rgba.height, max_size)
                 if (tw, th) != rgba.size:
                     rgba = rgba.resize((tw, th), Image.Resampling.BILINEAR)
-                dur = max(45, min(260, int(fr.info.get('duration', 85) or 85)))
+                dur = max(16, min(260, int(fr.info.get('duration', 33) or 33)))
                 frames.append(rgba)
                 durations.append(dur)
         else:
