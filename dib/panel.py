@@ -192,11 +192,11 @@ class MainPanel:
     """A draggable toolbar with functions above the current round and its actions."""
 
     DEFAULT_LOOK = {
-        'mode': {'text': '模式: 黑8人机', 'kind': 'on'},
+        'mode': {'text': '▶ 开始游戏', 'kind': 'primary'},
         'moyu': {'text': '🐟 摸鱼', 'kind': 'gold'},
         'guide': {'text': '辅助线 开', 'kind': 'on'},
         'rank': {'text': '排名', 'kind': 'off'},
-        'boss_key': {'text': '隐藏: F12', 'kind': 'ghost'},
+        'settings': {'text': '⚙ 设置(F12)', 'kind': 'ghost'},
         'felt': {'text': '台面 开', 'kind': 'ghost'},
         'update': {'text': '检查更新', 'kind': 'ghost'},
     }
@@ -206,6 +206,7 @@ class MainPanel:
         root.configure(bg=BG)
         root.overrideredirect(True)
         self.root = root
+        self.drag_enabled = True
         self.pills = {}
         self.look = {key: dict(value) for key, value in self.DEFAULT_LOOK.items()}
         self.time_title = tk.StringVar(root, value='本局用时')
@@ -226,12 +227,12 @@ class MainPanel:
         functions.grid(row=0, column=1, sticky='ew')
         groups = []
         for items in (
-                (('mode', '模式: 黑8人机', 'cycle_mode', 'on'),
+                (('mode', '▶ 开始游戏', 'cycle_mode', 'primary'),
                  ('moyu', '🐟 摸鱼', 'open_moyu', 'gold'),
                  ('guide', '辅助线', 'toggle_guide', 'on'),
                  ('felt', '台面', 'toggle_felt', 'ghost'),
                  ('white', '白球', 'white_ball', 'ghost')),
-                (('boss_key', '隐藏: F12', 'config_boss_key', 'ghost'),
+                (('settings', '⚙ 设置(F12)', 'open_settings', 'ghost'),
                  ('rank', '排名', 'toggle_rank', 'off'),
                  ('leaderboard', '榜单', 'leaderboard', 'soft'),
                  ('update', '更新', 'check_updates', 'ghost'))):
@@ -313,14 +314,21 @@ class MainPanel:
         if hasattr(self, 'spin_pad') and self.spin_pad.winfo_exists():
             self.spin_pad.set_spin(sx, sy)
 
+    def set_drag_enabled(self, enabled: bool):
+        self.drag_enabled = bool(enabled)
+
     def _draggable(self, widget):
         widget.bind('<ButtonPress-1>', self._drag_start)
         widget.bind('<B1-Motion>', self._drag_move)
 
     def _drag_start(self, event):
+        if not self.drag_enabled:
+            return
         self.drag_offset = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
 
     def _drag_move(self, event):
+        if not self.drag_enabled or not hasattr(self, 'drag_offset'):
+            return
         x, y = self.drag_offset
         self.root.geometry(f'+{event.x_root - x}+{event.y_root - y}')
 
@@ -592,10 +600,13 @@ def show_update_dialog(root, current, info, entries, on_download):
 class LanDialog:
     """LAN multiplayer hub: browse/create rooms, choose player seats vs spectate, and send danmaku."""
 
-    def __init__(self, root, callbacks, get_status):
+    def __init__(self, root, callbacks, get_status, *, sticker_store=None, get_chat_history=None):
         self.root = root
         self.callbacks = callbacks
         self.get_status = get_status
+        self.sticker_store = sticker_store
+        self.get_chat_history = get_chat_history
+        self.lobby_chat_view = None
         self.scanner = LanScanner()
         self.scanner.start()
         self.discovered = []
@@ -605,7 +616,8 @@ class LanDialog:
         self.top = tk.Toplevel(root)
         self.top.title('局域网黑8房间')
         self.top.configure(bg=BG)
-        self.top.transient(root)
+        if root.state() != 'withdrawn':
+            self.top.transient(root)
         self.top.resizable(False, False)
         try:
             self.top.iconbitmap(str(card.LOGO.with_suffix('.ico')))
@@ -757,16 +769,37 @@ class LanDialog:
 
         danmaku_card = tk.Frame(self.lobby_view, bg=CARD, padx=12, pady=10, highlightthickness=1, highlightbackground='#263d36')
         danmaku_card.pack(fill='x', pady=(0, 10))
-        tk.Label(danmaku_card, text='发送弹幕（桌布最上方从右往左飘过，全房间可见）',
-                 font=(FONT, 9), fg=MUTED, bg=CARD).pack(anchor='w', pady=(0, 6))
+        chat_hdr = tk.Frame(danmaku_card, bg=CARD)
+        chat_hdr.pack(fill='x', pady=(0, 6))
+        tk.Label(chat_hdr, text='房间聊天与表情包（开局前也能打字/发表情，点击他人表情即可一键收藏）',
+                 font=(FONT, 9, 'bold'), fg=TEXT, bg=CARD).pack(side='left')
+        self.lobby_feedback_var = tk.StringVar(self.top, value='')
+        tk.Label(chat_hdr, textvariable=self.lobby_feedback_var, font=(FONT, 8), fg=SELF_COLOR, bg=CARD).pack(side='right')
+
+        if self.sticker_store is not None:
+            from .chat_ui import ChatLogView
+            self.lobby_chat_view = ChatLogView(
+                danmaku_card,
+                self.sticker_store,
+                width=468,
+                height=165,
+                on_collect_sticker=self.callbacks.get('on_collect_sticker'),
+                on_feedback=self.lobby_feedback_var.set,
+            )
+            self.lobby_chat_view.pack(fill='x', pady=(0, 8))
+
         drow = tk.Frame(danmaku_card, bg=CARD)
         drow.pack(fill='x')
         self.dialog_danmaku_var = tk.StringVar(self.top, value='')
         d_entry = tk.Entry(drow, textvariable=self.dialog_danmaku_var, font=(FONT, 9), bg=BG, fg=TEXT,
-                           insertbackground=TEXT, relief='flat', bd=4, width=34)
+                           insertbackground=TEXT, relief='flat', bd=4, width=28)
         d_entry.pack(side='left', fill='x', expand=True)
         d_entry.bind('<Return>', self._on_send_danmaku)
-        Pill(drow, '发送弹幕', self._on_send_danmaku, 'on', padx=12, pady=5).pack(side='left', padx=(8, 0))
+        Pill(drow, '发送', self._on_send_danmaku, 'on', padx=10, pady=5).pack(side='left', padx=(6, 0))
+        if self.callbacks.get('open_stickers'):
+            Pill(drow, '😊 表情', self.callbacks['open_stickers'], 'soft', padx=9, pady=5).pack(side='left', padx=(5, 0))
+        if self.callbacks.get('open_history'):
+            Pill(drow, '📜 完整记录', self.callbacks['open_history'], 'ghost', padx=8, pady=5).pack(side='left', padx=(4, 0))
 
         # --- Footer ---
         footer = tk.Frame(shell, bg=BG)
@@ -924,6 +957,9 @@ class LanDialog:
                 self.start_match_btn.pack_forget()
                 self.return_lobby_btn.pack_forget()
 
+            if self.lobby_chat_view is not None and self.get_chat_history is not None:
+                self.lobby_chat_view.sync(self.get_chat_history())
+
             # Auto-close lobby dialog for guests when the host starts the match so the table is clear!
             if started and not self.last_match_started and role == 'guest':
                 self.last_match_started = True
@@ -1046,6 +1082,10 @@ class LanDialog:
     def _on_leave(self):
         self.callbacks['leave']()
         self.last_match_started = False
+
+    def sync_chat(self, entries: list[dict]):
+        if self.alive() and self.lobby_chat_view is not None:
+            self.lobby_chat_view.sync(entries)
 
     def alive(self) -> bool:
         return self.top is not None and self.top.winfo_exists()
@@ -1230,6 +1270,7 @@ def ask_startup_mode(
     on_edit_profile=None,
     *,
     is_startup: bool = True,
+    in_game: bool = False,
 ) -> str | None:
     """Mode launcher modal shown after login (or when clicking Mode in toolbar).
 
@@ -1355,6 +1396,8 @@ def ask_startup_mode(
     footer.pack(fill='x')
     Pill(footer, '本地双人黑8', lambda: pick('pvp'), 'ghost', padx=8, pady=4, font_size=8).pack(side='left')
     Pill(footer, '经典图标清台', lambda: pick('classic'), 'ghost', padx=8, pady=4, font_size=8).pack(side='left', padx=(4, 0))
+    if in_game:
+        Pill(footer, '返回桌面待机', lambda: pick('standby'), 'ghost', padx=8, pady=4, font_size=8).pack(side='left', padx=(4, 0))
     close_txt = '退出软件' if is_startup else '取消'
     Pill(footer, close_txt, lambda: pick(None), 'soft', padx=12, pady=5, font_size=8).pack(side='right')
 
@@ -1522,6 +1565,10 @@ class AutoUpdateDialog:
         if not self.downloading:
             self.progress_var.set('已保存更新源，正在检查更新…')
             self.callbacks['save_url'](self.url_var.get().strip(), self)
+
+    def sync_chat(self, entries: list[dict]):
+        if self.alive() and self.lobby_chat_view is not None:
+            self.lobby_chat_view.sync(entries)
 
     def alive(self) -> bool:
         return self.top is not None and self.top.winfo_exists()
