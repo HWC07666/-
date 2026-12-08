@@ -1416,10 +1416,10 @@ class BilliardsOverlay:
                 session.send({
                     'type': 'shot_start',
                     'snap': self.table.export_lan_state(),
-                    'dx': round(dx, 5),
-                    'dy': round(dy, 5),
-                    'power': round(power_norm, 4),
-                    'spin': [round(sx, 3), round(sy, 3)],
+                    'dx': float(dx),
+                    'dy': float(dy),
+                    'power': float(power_norm),
+                    'spin': [float(sx), float(sy)],
                     'shots': shot_num,
                 })
                 self.last_lan_shot_sent = shot_key

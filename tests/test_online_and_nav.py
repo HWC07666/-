@@ -542,6 +542,60 @@ class OnlineAndNavTests(unittest.TestCase):
             wny_g = (guest_t.white.y - guest_t.bounds[1]) / guest_t.height
             self.assertLess(math.hypot(wnx_h - wnx_g, wny_h - wny_g), 0.004)
 
+    def test_canonical_15ball_break_bit_exact_across_4k_1440p_1080p_768p(self):
+        """A full 15-ball high-power break shot with spin across 4K, 1440p, 1080p, and 768p
+        with jittery disparate frame rates MUST produce 0.000px error, identical pockets, and zero rack refresh!
+        """
+        import json
+        import math
+        import random
+        from dib.table import BilliardsMotion
+
+        for h_work, g_work in (
+            ((0, 0, 1920, 1040), (0, 0, 2560, 1400)),
+            ((0, 0, 1920, 1040), (0, 0, 1366, 728)),
+            ((0, 0, 3840, 2100), (0, 0, 1920, 1040)),
+        ):
+            h = BilliardsMotion(h_work, [(48, 48)] * 15, mode=MODE_8BALL_LAN)
+            g = BilliardsMotion(g_work, [(48, 48)] * 15, mode=MODE_8BALL_LAN)
+            h.lan_role = 'host'; h.lan_local_player = 0; h.lan_match_started = True; h.lan_connected = True
+            g.lan_role = 'guest'; g.lan_local_player = 1; g.lan_match_started = True; g.lan_connected = True
+
+            g.apply_lan_state(json.loads(json.dumps(h.export_lan_state())), online_sim=True, force=True)
+            h.aim = (0.999, 0.025)
+            self.assertTrue(h.shoot(0.88, now=1.0, spin=(0.35, 0.4)))
+            sdx, sdy, spwr, ssx, ssy, snum = h.last_shot_info
+            shot_pkt = json.loads(json.dumps({
+                'snap': h.export_lan_state(), 'dx': sdx, 'dy': sdy, 'power': spwr, 'spin': [ssx, ssy], 'shots': snum,
+            }))
+            g.apply_lan_state(shot_pkt['snap'], online_sim=True, force=True)
+            g.start_guest_shot(shot_pkt['dx'], shot_pkt['dy'], shot_pkt['power'], shot_pkt['spin'],
+                               shots=shot_pkt['shots'], is_host_space=True)
+
+            rng = random.Random(7)
+            t_h = 1.0
+            for _ in range(1200):
+                if h.state in ('stroke', 'rolling'):
+                    dt_h = rng.uniform(0.014, 0.032)
+                    t_h += dt_h
+                    h.step(dt_h, t_h)
+                if g._guest_sim_active and g._guest_sim_stopped_for == 0.0:
+                    g.step_guest_effects(rng.uniform(0.005, 0.012), online_sim=True)
+                if h.state not in ('stroke', 'rolling') and g._guest_sim_stopped_for > 0.0:
+                    break
+
+            self.assertEqual(h.sunk, g.sunk)
+            for i in range(15):
+                if (i + 1) not in h.sunk:
+                    hnx = (h.icons[i].x - h.bounds[0]) / h.width
+                    hny = (h.icons[i].y - h.bounds[1]) / h.height
+                    gnx = (g.icons[i].x - g.bounds[0]) / g.width
+                    gny = (g.icons[i].y - g.bounds[1]) / g.height
+                    self.assertLess(math.hypot(hnx - gnx, hny - gny) * h.width, 1e-4)
+            rack_chg = g.apply_lan_state(json.loads(json.dumps(h.export_lan_state())), online_sim=True)
+            self.assertFalse(rack_chg)
+            self.assertEqual(len(g._guest_settle_targets), 0)
+
     def test_online_public_lobby_discovery_and_private_room_hiding(self):
         """Public online rooms appear in OnlineScanner and vanish on close;
         private online rooms stay hidden from lobby yet allow direct 6-digit code join.

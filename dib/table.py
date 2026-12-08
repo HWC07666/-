@@ -35,6 +35,20 @@ AI_PLACE_DELAY = .55
 AI_AIM_SECONDS = .65
 AI_CHARGE_SECONDS = .55
 
+# Canonical power-of-two virtual physics table for LAN/Online 8-ball so Host & Guest
+# execute bit-for-bit identical IEEE-754 physics regardless of monitor resolution or DPI.
+CANON_W = 2048.0
+CANON_H = 1024.0
+CANON_RADIUS = 56.0          # 56 / 1024 = 0.0546875 (exact binary fraction)
+CANON_WHITE_RADIUS = 32.0    # 32 / 1024 = 0.03125   (exact power of 2)
+CANON_POCKET_RADIUS = 48.0   # 48 / 1024 = 0.046875  (exact binary fraction)
+CANON_POCKETS = (
+    (0.0, 0.0), (CANON_W * 0.5, 0.0), (CANON_W, 0.0),
+    (0.0, CANON_H), (CANON_W * 0.5, CANON_H), (CANON_W, CANON_H),
+)
+CANON_FIXED_DT = 1.0 / 60.0
+CANON_STROKE_TICKS = 5       # 5 * (1/60) = 0.0833s exact deterministic cue stroke
+
 
 def clamp_spin(sx: float, sy: float) -> tuple[float, float]:
     """Clamp cue hit-point ``(sx, sy)`` into the playable cue-ball disk (radius 0.85)."""
@@ -158,12 +172,19 @@ class BilliardsMotion:
         self.lan_spectator_count = 0
         self.guide_allowed = True
         self._guest_extrap_age = 0.0
+        self._canon_state = None
+        self._canon_rack = None
+        self._canon_follow = [0.0, 0.0]
+        self._canon_stroke_ticks = 0
+        self._canon_shot_dir = (1.0, 0.0)
+        self._canon_shot_speed = 0.0
         self._build_layout()
         self.last_shot_info = None
         self._host_aspect = None
         self._phys_accum = 0.0
         self._guest_sim_active = False
         self._guest_sim_shots = -1
+        self._guest_sim_stopped_for = 0.0
         self._guest_settle_targets = {}
         self._remote_aim_target = None
         self._remote_charge_target = None
@@ -196,6 +217,29 @@ class BilliardsMotion:
         active = min(15, total) if self.is_eight_ball else total
         self.active_icon_count = active
         columns = max(1, math.ceil((math.sqrt(8 * active + 1) - 1) / 2))
+        if self.mode == MODE_8BALL_LAN:
+            # All LAN/Online clients share exact canonical 2048x1024 ratios scaled to their 2:1 felt.
+            scale = self.height / CANON_H
+            self.radius = CANON_RADIUS * scale
+            self.white_radius = CANON_WHITE_RADIUS * scale
+            self.pocket_radius = CANON_POCKET_RADIUS * scale
+            self.tile = min(64, (self.radius / .46) * .70)
+            canon_pitch = CANON_RADIUS / .46
+            self._canon_rack = []
+            for column in range(columns):
+                depth = min(column + 1, active - len(self._canon_rack))
+                for i in range(depth):
+                    cx = CANON_W * .52 + column * canon_pitch * .84
+                    cy = CANON_H * .5 + (i - (depth - 1) / 2) * canon_pitch * .95
+                    self._canon_rack.append((cx, cy))
+            while len(self._canon_rack) < total:
+                self._canon_rack.append((-500.0, -500.0))
+            sx = self.width / CANON_W
+            sy = self.height / CANON_H
+            self.rack = [(left + cx * sx, top + cy * sy) for cx, cy in self._canon_rack]
+            return
+        self._canon_rack = None
+        self.pocket_radius = min(49, max(18, self.height * .047))
         pitch = min(94, self.width * .45 / (columns + .5), self.height * .79 / columns)
         self.tile = min(64, pitch * .70)
         self.radius = pitch * .46
@@ -243,10 +287,129 @@ class BilliardsMotion:
         self._phys_accum = 0.0
         self._guest_sim_active = False
         self._guest_sim_shots = -1
+        self._guest_sim_stopped_for = 0.0
         self._guest_settle_targets = {}
         self._remote_aim_target = None
         self._remote_charge_target = None
         self.reset()
+
+    def _sync_screen_from_canon(self):
+        """Project canonical 2048x1024 physics coordinates onto local screen pixels (never mutating canon)."""
+        if self._canon_state is None:
+            return
+        left, top, _, _ = self.bounds
+        sx = self.width / CANON_W
+        sy = self.height / CANON_H
+        for body, cst in zip(self.bodies, self._canon_state):
+            body.x = left + cst[0] * sx
+            body.y = top + cst[1] * sy
+            body.vx = cst[2] * sx
+            body.vy = cst[3] * sy
+
+    def _sync_canon_from_screen_if_dirty(self):
+        """If external caller/test poked screen coords directly, pull them into canonical state."""
+        if self._canon_state is None:
+            return
+        left, top, _, _ = self.bounds
+        sx = self.width / CANON_W
+        sy = self.height / CANON_H
+        inv_sx = CANON_W / max(1.0, float(self.width))
+        inv_sy = CANON_H / max(1.0, float(self.height))
+        for body, cst in zip(self.bodies, self._canon_state):
+            px = left + cst[0] * sx
+            py = top + cst[1] * sy
+            if abs(body.x - px) > 1e-3 or abs(body.y - py) > 1e-3:
+                cst[0] = (body.x - left) * inv_sx
+                cst[1] = (body.y - top) * inv_sy
+                cst[2] = body.vx * inv_sx
+                cst[3] = body.vy * inv_sy
+
+    def _step_canon_fixed_tick(self) -> bool:
+        """Advance exactly one 1/60s tick in canonical 2048x1024 space. Returns True when balls stop."""
+        if self._canon_state is None:
+            return True
+        if self.state == 'stroke':
+            self._canon_stroke_ticks += 1
+            self.stroke = self._canon_stroke_ticks * CANON_FIXED_DT
+            if self._canon_stroke_ticks >= CANON_STROKE_TICKS:
+                dx, dy = self._canon_shot_dir
+                self._canon_state[0][2] = dx * self._canon_shot_speed
+                self._canon_state[0][3] = dy * self._canon_shot_speed
+                self.state = 'rolling'
+            self._sync_screen_from_canon()
+            return False
+
+        left, top, _, _ = self.bounds
+        orig_bounds = self.bounds
+        orig_w = self.width
+        orig_h = self.height
+        orig_pockets = self.pockets
+        orig_r = self.radius
+        orig_wr = self.white_radius
+        orig_pr = self.pocket_radius
+        sx = orig_w / CANON_W
+        sy = orig_h / CANON_H
+        stopped = False
+        try:
+            self.bounds = (0.0, 0.0, CANON_W, CANON_H)
+            self.width = CANON_W
+            self.height = CANON_H
+            self.pockets = CANON_POCKETS
+            self.radius = CANON_RADIUS
+            self.white_radius = CANON_WHITE_RADIUS
+            self.pocket_radius = CANON_POCKET_RADIUS
+            for idx, (body, cst) in enumerate(zip(self.bodies, self._canon_state)):
+                body.x = cst[0]
+                body.y = cst[1]
+                body.vx = cst[2]
+                body.vy = cst[3]
+                body.radius = CANON_WHITE_RADIUS if idx == 0 else CANON_RADIUS
+            self.cue_follow_vx, self.cue_follow_vy = self._canon_follow[0], self._canon_follow[1]
+
+            prev_exits = set(self.exits.keys())
+            self._step_ball_physics(CANON_FIXED_DT)
+
+            for idx, (body, cst) in enumerate(zip(self.bodies, self._canon_state)):
+                cst[0] = body.x
+                cst[1] = body.y
+                cst[2] = body.vx
+                cst[3] = body.vy
+            self._canon_follow[0] = self.cue_follow_vx
+            self._canon_follow[1] = self.cue_follow_vy
+
+            for idx in set(self.exits.keys()) - prev_exits:
+                ex, ey, etx, ety, age = self.exits[idx]
+                self.exits[idx] = (left + ex * sx, top + ey * sy, left + etx * sx, top + ety * sy, age)
+
+            max_spd = max(
+                (math.hypot(self._canon_state[idx][2], self._canon_state[idx][3])
+                 for idx in range(len(self.bodies)) if idx not in self.sunk),
+                default=0.0,
+            )
+            stopped = (self.cue_follow_timer <= 0 and max_spd < CANON_H * STOP_SPEED)
+            if stopped:
+                for cst in self._canon_state:
+                    cst[2] = 0.0
+                    cst[3] = 0.0
+                self._canon_follow[0] = self._canon_follow[1] = 0.0
+                for body in self.bodies:
+                    body.vx = body.vy = body.impact = body.angle = 0.0
+                self.cue_spin_x = self.cue_spin_y = 0.0
+                self.cue_follow_vx = self.cue_follow_vy = self.cue_follow_timer = 0.0
+                self.charge = 0.0
+        finally:
+            self.bounds = orig_bounds
+            self.width = orig_w
+            self.height = orig_h
+            self.pockets = orig_pockets
+            self.radius = orig_r
+            self.white_radius = orig_wr
+            self.pocket_radius = orig_pr
+            self.white.radius = orig_wr
+            for icon_body in self.icons:
+                icon_body.radius = orig_r
+            self._sync_screen_from_canon()
+        return stopped
 
     def reset(self):
         left, top, _, bottom = self.bounds
@@ -299,6 +462,18 @@ class BilliardsMotion:
         self.shot_alive_before = set()
         self._ai_plan = None
         self._ai_aim_start = None
+        if self.mode == MODE_8BALL_LAN and self._canon_rack is not None:
+            self._canon_state = [
+                [CANON_W * .20, CANON_H * .5, 0.0, 0.0],
+                *([cx, cy, 0.0, 0.0] for cx, cy in self._canon_rack),
+            ]
+            self._canon_follow = [0.0, 0.0]
+            self._canon_stroke_ticks = 0
+            self._canon_shot_dir = (1.0, 0.0)
+            self._canon_shot_speed = 0.0
+            self._sync_screen_from_canon()
+        else:
+            self._canon_state = None
         self.aim = self._aim()
         self.poses = self._poses()
         if self.snapshot_sink is not None:
@@ -483,7 +658,16 @@ class BilliardsMotion:
         if self.state != 'ready':
             return False
         sx, sy = clamp_spin(*spin) if spin is not None else self.spin
-        power_norm = max(0.0, min(1.0, power))
+        power_norm = max(0.0, min(1.0, float(power)))
+        al = math.hypot(self.aim[0], self.aim[1]) or 1.0
+        dx, dy = float(self.aim[0]) / al, float(self.aim[1]) / al
+        self.aim = (dx, dy)
+        if self._canon_state is not None:
+            self._sync_canon_from_screen_if_dirty()
+            self._canon_stroke_ticks = 0
+            self._canon_shot_dir = (dx, dy)
+            self._canon_shot_speed = CANON_H * (.12 + 3.05 * power_norm) * 1.58
+            self._canon_follow = [0.0, 0.0]
         self.shot_was_break = self.break_shot
         self.shot_first_hit = None
         self.shot_pocketed = []
@@ -493,10 +677,10 @@ class BilliardsMotion:
         self.state = 'stroke'
         self.stroke = 0.
         self._phys_accum = 0.0
-        self.power = self._shot_speed(power)
+        self.power = self._shot_speed(power_norm)
         self.cue_spin_x = sx * (0.35 + 0.65 * power_norm)
         self.cue_spin_y = sy * (0.35 + 0.65 * power_norm)
-        self.cue_strike_dir = self.aim
+        self.cue_strike_dir = (dx, dy)
         self.cue_follow_vx = 0.0
         self.cue_follow_vy = 0.0
         self.cue_follow_timer = 0.0
@@ -505,7 +689,7 @@ class BilliardsMotion:
         self.spin = (0.0, 0.0)
         self.break_shot = False
         self.shots += 1
-        self.last_shot_info = (float(self.aim[0]), float(self.aim[1]), float(power_norm), float(sx), float(sy), int(self.shots))
+        self.last_shot_info = (dx, dy, power_norm, float(sx), float(sy), int(self.shots))
         if self.first_shot_at is None:
             self.first_shot_at = self.clock if now is None else now
             self.clock = max(self.clock, self.first_shot_at)
@@ -732,6 +916,26 @@ class BilliardsMotion:
             if self.is_ai_turn():
                 self._step_ai_turn(now)
             return
+        if self.mode == MODE_8BALL_LAN and self._canon_state is not None:
+            # Canonical 2048x1024 fixed-1/60s simulation: bit-for-bit identical between Host & Guest!
+            self._phys_accum += dt
+            stopped = False
+            while self._phys_accum >= CANON_FIXED_DT:
+                self._phys_accum -= CANON_FIXED_DT
+                if self._step_canon_fixed_tick():
+                    stopped = True
+                    break
+            if stopped:
+                self.ready_for = 0.
+                if self.is_eight_ball and self.rules is not None:
+                    self._finish_eight_ball_shot(now)
+                elif self.white_sunk:
+                    self.state = 'return_white'
+                else:
+                    self.state = 'ready'
+                    self.aim = self._aim()
+            self.poses = self._poses()
+            return
         if self.state == 'stroke':
             self.stroke += dt
             if self.stroke < .082:
@@ -742,21 +946,9 @@ class BilliardsMotion:
             self._phys_accum = self.stroke - .082
         else:
             self._phys_accum += dt
-        fixed_dt = 1.0 / 60.0
-        # Use deterministic 1/60s physics steps in LAN/Online 8-ball so Host & Guest run identical substeps!
-        if self.mode == MODE_8BALL_LAN:
-            ran = False
-            while self._phys_accum >= fixed_dt:
-                self._phys_accum -= fixed_dt
-                self._step_ball_physics(fixed_dt)
-                ran = True
-            if not ran:
-                self.poses = self._poses()
-                return
-        else:
-            step_dt = self._phys_accum
-            self._phys_accum = 0.0
-            self._step_ball_physics(step_dt)
+        step_dt = self._phys_accum
+        self._phys_accum = 0.0
+        self._step_ball_physics(step_dt)
         cleared = (not self.is_eight_ball) and (self.pocketed_icons == self.active_icon_count)
         stopped = (self.cue_follow_timer <= 0
                    and max((math.hypot(body.vx, body.vy) for body in self.active_bodies()), default=0) < self.height * STOP_SPEED)
@@ -824,6 +1016,13 @@ class BilliardsMotion:
         body.x = min(right - body.radius - 2, x)
         body.y = cy
         body.vx = body.vy = body.impact = body.angle = 0.
+        if self._canon_state is not None:
+            self._canon_state[eight_idx] = [
+                (body.x - left) * (CANON_W / max(1.0, float(self.width))),
+                (body.y - top) * (CANON_H / max(1.0, float(self.height))),
+                0.0, 0.0,
+            ]
+            self._sync_screen_from_canon()
         self.sunk.discard(eight_idx)
         self.exits.pop(eight_idx, None)
 
@@ -900,6 +1099,14 @@ class BilliardsMotion:
             return False
         self.white.x = x
         self.white.y = y
+        if self._canon_state is not None:
+            left, top, _, _ = self.bounds
+            self._canon_state[0] = [
+                (x - left) * (CANON_W / max(1.0, float(self.width))),
+                (y - top) * (CANON_H / max(1.0, float(self.height))),
+                0.0, 0.0,
+            ]
+            self._sync_screen_from_canon()
         self.sunk.discard(0)
         self.white_sunk = False
         self.state = 'ready'
@@ -1050,14 +1257,24 @@ class BilliardsMotion:
         return (sx / length, sy / length)
 
     def start_guest_shot(self, dx: float, dy: float, power: float, spin=None, *, shots: int | None = None, is_host_space: bool = True):
-        """Begin a local 60 FPS physics simulation on an Online Guest from a Host ``shot_start`` or 0ms prediction."""
+        """Begin a local 60 FPS canonical physics simulation on an Online Guest from Host ``shot_start`` or 0ms prediction."""
+        if self._guest_settle_targets:
+            for body_idx, (tx, ty) in self._guest_settle_targets.items():
+                body = self.white if body_idx == 0 else (
+                    self.icons[body_idx - 1] if 1 <= body_idx <= self.active_icon_count else None
+                )
+                if body is not None:
+                    body.x, body.y = tx, ty
+            self._guest_settle_targets = {}
+            self._sync_screen_from_canon()
+
         if is_host_space:
-            hdx, hdy = dx, dy
+            hdx, hdy = float(dx), float(dy)
             hl = math.hypot(hdx, hdy) or 1.0
             hdx, hdy = hdx / hl, hdy / hl
             sdx, sdy = self.host_aim_to_screen_aim(hdx, hdy)
         else:
-            sdx, sdy = dx, dy
+            sdx, sdy = float(dx), float(dy)
             sl = math.hypot(sdx, sdy) or 1.0
             sdx, sdy = sdx / sl, sdy / sl
             hdx, hdy = self.screen_aim_to_host_aim(sdx, sdy)
@@ -1066,6 +1283,12 @@ class BilliardsMotion:
         self._guest_sim_host_aim = (hdx, hdy)
         power_norm = max(MIN_SHOT_CHARGE, min(1.0, float(power)))
         sx, sy = clamp_spin(spin[0], spin[1]) if (spin is not None and len(spin) == 2) else (0.0, 0.0)
+        if self._canon_state is not None:
+            self._sync_canon_from_screen_if_dirty()
+            self._canon_stroke_ticks = 0
+            self._canon_shot_dir = (hdx, hdy)
+            self._canon_shot_speed = CANON_H * (.12 + 3.05 * power_norm) * 1.58
+            self._canon_follow = [0.0, 0.0]
         self.charge = power_norm
         self.state = 'stroke'
         self.stroke = 0.0
@@ -1085,6 +1308,7 @@ class BilliardsMotion:
         self._guest_sim_active = True
         self._guest_sim_shots = int(self.shots)
         self._guest_sim_elapsed = 0.0
+        self._guest_sim_stopped_for = 0.0
         self._phys_accum = 0.0
         self._guest_settle_targets = {}
         self._remote_aim_target = None
@@ -1235,36 +1459,49 @@ class BilliardsMotion:
 
         if online_sim and self._guest_sim_active:
             self._guest_sim_elapsed = getattr(self, '_guest_sim_elapsed', 0.0) + dt
-            fixed_dt = 1.0 / 60.0
-            if self.state == 'stroke':
-                self.stroke += dt
-                if self.stroke >= .082:
-                    hdx, hdy = getattr(self, '_guest_sim_host_aim', self.aim)
-                    guest_aspect = float(self.width) / max(1.0, float(self.height))
-                    host_aspect = float(self._host_aspect) if self._host_aspect else guest_aspect
-                    # Convert Host-space velocity into Guest's screen-space vx so _step_ball_physics_host_congruent restores exact hdx*power
-                    inv_sx = guest_aspect / max(0.1, host_aspect)
-                    self.white.vx = (hdx * self.power) * inv_sx
-                    self.white.vy = hdy * self.power
-                    self.state = 'rolling'
-                    self._phys_accum = self.stroke - .082
-            elif self.state == 'rolling':
-                self._phys_accum += dt
-            if self.state == 'rolling':
-                while self._phys_accum >= fixed_dt:
-                    self._phys_accum -= fixed_dt
-                    self._step_ball_physics_host_congruent(fixed_dt)
-                stopped = (
-                    self.cue_follow_timer <= 0
-                    and max((math.hypot(body.vx, body.vy) for body in self.active_bodies()), default=0)
-                    < self.height * STOP_SPEED
-                )
-                if stopped:
-                    for body in self.bodies:
-                        body.vx = body.vy = body.impact = body.angle = 0.0
-                    self.cue_spin_x = self.cue_spin_y = 0.0
-                    self.cue_follow_vx = self.cue_follow_vy = self.cue_follow_timer = 0.0
-                    self.charge = 0.0
+            if self._canon_state is not None:
+                if self._guest_sim_stopped_for > 0.0:
+                    self._guest_sim_stopped_for += dt
+                    # Safety release if Host's settlement packet was lost on the network
+                    if self._guest_sim_stopped_for >= 3.0:
+                        self._guest_sim_active = False
+                else:
+                    self._phys_accum += dt
+                    while self._phys_accum >= CANON_FIXED_DT:
+                        self._phys_accum -= CANON_FIXED_DT
+                        if self._step_canon_fixed_tick():
+                            self._guest_sim_stopped_for = 0.001
+                            break
+            else:
+                fixed_dt = CANON_FIXED_DT
+                if self.state == 'stroke':
+                    self.stroke += dt
+                    if self.stroke >= .082:
+                        hdx, hdy = getattr(self, '_guest_sim_host_aim', self.aim)
+                        guest_aspect = float(self.width) / max(1.0, float(self.height))
+                        host_aspect = float(self._host_aspect) if self._host_aspect else guest_aspect
+                        inv_sx = guest_aspect / max(0.1, host_aspect)
+                        self.white.vx = (hdx * self.power) * inv_sx
+                        self.white.vy = hdy * self.power
+                        self.state = 'rolling'
+                        self._phys_accum = self.stroke - .082
+                elif self.state == 'rolling':
+                    self._phys_accum += dt
+                if self.state == 'rolling':
+                    while self._phys_accum >= fixed_dt:
+                        self._phys_accum -= fixed_dt
+                        self._step_ball_physics_host_congruent(fixed_dt)
+                    stopped = (
+                        self.cue_follow_timer <= 0
+                        and max((math.hypot(body.vx, body.vy) for body in self.active_bodies()), default=0)
+                        < self.height * STOP_SPEED
+                    )
+                    if stopped:
+                        for body in self.bodies:
+                            body.vx = body.vy = body.impact = body.angle = 0.0
+                        self.cue_spin_x = self.cue_spin_y = 0.0
+                        self.cue_follow_vx = self.cue_follow_vy = self.cue_follow_timer = 0.0
+                        self.charge = 0.0
         elif self.state == 'rolling' and self._guest_extrap_age < 0.036:
             step = min(dt, 0.036 - self._guest_extrap_age)
             self._guest_extrap_age += step
@@ -1278,24 +1515,61 @@ class BilliardsMotion:
         self.poses = self._poses()
 
     def export_lan_state(self) -> dict:
-        """Export resolution-independent normalized table state (including exact radii & velocities)."""
-        left, top, _, _ = self.bounds
-        w = max(1.0, float(self.width))
-        h = max(1.0, float(self.height))
-        balls = []
-        for idx in range(self.active_icon_count):
-            body = self.icons[idx]
-            num = self.ball_numbers[idx]
-            balls.append([
-                num,
-                round((body.x - left) / w, 5),
-                round((body.y - top) / h, 5),
-                round(body.angle, 1),
-                (idx + 1) in self.sunk,
-                round(body.impact, 3),
-                round(body.vx / w, 4),
-                round(body.vy / h, 4),
-            ])
+        """Export exact canonical normalized table state (power-of-two exact floats for bit-identical sync)."""
+        use_canon = (self._canon_state is not None)
+        if use_canon:
+            self._sync_canon_from_screen_if_dirty()
+            balls = []
+            for idx in range(self.active_icon_count):
+                body = self.icons[idx]
+                cst = self._canon_state[idx + 1]
+                num = self.ball_numbers[idx]
+                balls.append([
+                    num,
+                    cst[0] / CANON_W,
+                    cst[1] / CANON_H,
+                    round(body.angle, 1),
+                    (idx + 1) in self.sunk,
+                    round(body.impact, 3),
+                    cst[2] / CANON_W,
+                    cst[3] / CANON_H,
+                ])
+            wc = self._canon_state[0]
+            wx_n, wy_n, wvx_n, wvy_n = wc[0] / CANON_W, wc[1] / CANON_H, wc[2] / CANON_W, wc[3] / CANON_H
+            geom = {
+                'r': CANON_RADIUS / CANON_H,
+                'wr': CANON_WHITE_RADIUS / CANON_H,
+                'pr': CANON_POCKET_RADIUS / CANON_H,
+                'aspect': CANON_W / CANON_H,
+            }
+        else:
+            left, top, _, _ = self.bounds
+            w = max(1.0, float(self.width))
+            h = max(1.0, float(self.height))
+            balls = []
+            for idx in range(self.active_icon_count):
+                body = self.icons[idx]
+                num = self.ball_numbers[idx]
+                balls.append([
+                    num,
+                    round((body.x - left) / w, 5),
+                    round((body.y - top) / h, 5),
+                    round(body.angle, 1),
+                    (idx + 1) in self.sunk,
+                    round(body.impact, 3),
+                    round(body.vx / w, 4),
+                    round(body.vy / h, 4),
+                ])
+            wx_n = round((self.white.x - left) / w, 5)
+            wy_n = round((self.white.y - top) / h, 5)
+            wvx_n = round(self.white.vx / w, 4)
+            wvy_n = round(self.white.vy / h, 4)
+            geom = {
+                'r': round(self.radius / h, 6),
+                'wr': round(self.white_radius / h, 6),
+                'pr': round(self.pocket_radius / h, 6),
+                'aspect': round(w / h, 6),
+            }
         rules = self.rules
         return {
             'type': 'state',
@@ -1313,21 +1587,16 @@ class BilliardsMotion:
             'guide_allowed': self.guide_allowed,
             'match_started': self.lan_match_started,
             'names': list(rules.player_names) if rules else ['房主', '客队'],
-            'geom': {
-                'r': round(self.radius / h, 6),
-                'wr': round(self.white_radius / h, 6),
-                'pr': round(self.pocket_radius / h, 6),
-                'aspect': round(w / h, 6),
-            },
+            'geom': geom,
             'white': {
-                'x': round((self.white.x - left) / w, 5),
-                'y': round((self.white.y - top) / h, 5),
-                'vx': round(self.white.vx / w, 4),
-                'vy': round(self.white.vy / h, 4),
+                'x': wx_n,
+                'y': wy_n,
+                'vx': wvx_n,
+                'vy': wvy_n,
                 'sunk': self.white_sunk,
-                'aim': [round(self.aim[0], 5), round(self.aim[1], 5)],
-                'charge': round(self.charge, 4),
-                'spin': [round(self.spin[0], 3), round(self.spin[1], 3)],
+                'aim': [float(self.aim[0]), float(self.aim[1])],
+                'charge': float(self.charge),
+                'spin': [float(self.spin[0]), float(self.spin[1])],
             },
             'balls': balls,
         }
@@ -1418,8 +1687,14 @@ class BilliardsMotion:
                 rack_changed = True
             body = self.icons[idx]
             was_sunk = (idx + 1) in self.sunk
-            tx = left + float(nx) * w
-            ty = top + float(ny) * h
+            fx = float(nx)
+            fy = float(ny)
+            fvx = float(entry[6]) if len(entry) >= 8 else 0.0
+            fvy = float(entry[7]) if len(entry) >= 8 else 0.0
+            if self._canon_state is not None:
+                self._canon_state[idx + 1] = [fx * CANON_W, fy * CANON_H, fvx * CANON_W, fvy * CANON_H]
+            tx = left + fx * w
+            ty = top + fy * h
             if smooth_settle and not is_sunk and not was_sunk:
                 dist = math.hypot(tx - body.x, ty - body.y)
                 if 0.5 < dist <= 140.0:
@@ -1432,11 +1707,8 @@ class BilliardsMotion:
                 body.y = ty
             body.angle = float(angle)
             body.impact = float(impact)
-            if len(entry) >= 8:
-                body.vx = float(entry[6]) * w
-                body.vy = float(entry[7]) * h
-            else:
-                body.vx = body.vy = 0.0
+            body.vx = fvx * w
+            body.vy = fvy * h
             if is_sunk:
                 self.sunk.add(idx + 1)
                 if not was_sunk and not rack_changed:
@@ -1468,8 +1740,14 @@ class BilliardsMotion:
             self.custom_player_names = list(self.rules.player_names)
 
         white_info = msg.get('white') or {}
-        wtx = left + float(white_info.get('x', 0.2)) * w
-        wty = top + float(white_info.get('y', 0.5)) * h
+        wfx = float(white_info.get('x', 0.2))
+        wfy = float(white_info.get('y', 0.5))
+        wfvx = float(white_info.get('vx', 0.0))
+        wfvy = float(white_info.get('vy', 0.0))
+        if self._canon_state is not None:
+            self._canon_state[0] = [wfx * CANON_W, wfy * CANON_H, wfvx * CANON_W, wfvy * CANON_H]
+        wtx = left + wfx * w
+        wty = top + wfy * h
         was_white_sunk = self.white_sunk
         self.white_sunk = bool(white_info.get('sunk', False))
         if smooth_settle and not self.white_sunk and not was_white_sunk:
@@ -1484,8 +1762,8 @@ class BilliardsMotion:
             self.white.y = wty
         if smooth_settle:
             self._guest_settle_targets = new_settle
-        self.white.vx = float(white_info.get('vx', 0.0)) * w
-        self.white.vy = float(white_info.get('vy', 0.0)) * h
+        self.white.vx = wfvx * w
+        self.white.vy = wfvy * h
         if self.white_sunk:
             self.sunk.add(0)
         else:
@@ -1569,9 +1847,19 @@ class BilliardsMotion:
             return False
         left, top, right, bottom = self.bounds
         r = self.white.radius
-        x = max(left + r, min(right - r, left + float(nx) * self.width))
-        y = max(top + r, min(bottom - r, top + float(ny) * self.height))
+        fnx = float(nx)
+        fny = float(ny)
+        x = max(left + r, min(right - r, left + fnx * self.width))
+        y = max(top + r, min(bottom - r, top + fny * self.height))
         if self.place_white(x, y):
+            if self._canon_state is not None:
+                # Preserve Guest's exact normalized canonical coordinates with zero screen-scale round-trip!
+                self._canon_state[0] = [
+                    max(CANON_WHITE_RADIUS, min(CANON_W - CANON_WHITE_RADIUS, fnx * CANON_W)),
+                    max(CANON_WHITE_RADIUS, min(CANON_H - CANON_WHITE_RADIUS, fny * CANON_H)),
+                    0.0, 0.0,
+                ]
+                self._sync_screen_from_canon()
             return True
         # Minor float/aspect rounding near a ball or pocket edge: nudge up to 16px to honor Guest's valid click
         for rad in (3.0, 6.0, 10.0, 16.0):
