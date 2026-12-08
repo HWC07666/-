@@ -21,6 +21,7 @@ from PIL import Image, ImageTk
 
 from . import card, diag
 from .lan import DEFAULT_GAME_PORT, LanScanner, default_room_name, local_lan_ip, parse_address, physical_lan_adapters
+from .online import OnlineScanner
 from .profile import (
     DEFAULT_AVATAR,
     EMPTY_AVATAR,
@@ -626,8 +627,12 @@ class LanDialog:
         self.browser_tab = 'online' if initial_tab == 'online' else 'lan'
         self.scanner = LanScanner()
         self.scanner.start()
+        self.online_scanner = OnlineScanner()
+        self.online_scanner.start()
         self.discovered = []
+        self.online_discovered = []
         self.has_scanned = False
+        self.has_scanned_online = False
         self.last_match_started = False
         self.active_view = None
         self.top = tk.Toplevel(root)
@@ -644,8 +649,6 @@ class LanDialog:
         self.top.protocol('WM_DELETE_WINDOW', self.close)
         self.top.bind('<Escape>', lambda event: self.close())
         self.select_tab(self.browser_tab)
-        if not self.get_status().get('role') and self.browser_tab == 'lan':
-            self._on_scan()
         self._refresh()
         self._center()
 
@@ -674,7 +677,7 @@ class LanDialog:
         self.tab_lan_btn = Pill(tab_bar, '📡 局域网房间（同 Wi-Fi）', lambda: self.select_tab('lan'),
                                 'primary', bold=True, padx=14, pady=6, font_size=9)
         self.tab_lan_btn.pack(side='left', padx=(0, 6))
-        self.tab_online_btn = Pill(tab_bar, '🌍 在线房间（跨网络 6 位房号）', lambda: self.select_tab('online'),
+        self.tab_online_btn = Pill(tab_bar, '🌍 在线房间（公开大厅 / 私密房号）', lambda: self.select_tab('online'),
                                    'soft', bold=True, padx=14, pady=6, font_size=9)
         self.tab_online_btn.pack(side='left')
 
@@ -740,43 +743,68 @@ class LanDialog:
         # --- Tab A2: Cross-Network Online Body ---
         self.online_tab_body = tk.Frame(self.browser_view, bg=BG)
 
-        ohost_card = tk.Frame(self.online_tab_body, bg=CARD, padx=12, pady=12, highlightthickness=1, highlightbackground='#263d36')
+        ohost_card = tk.Frame(self.online_tab_body, bg=CARD, padx=12, pady=10, highlightthickness=1, highlightbackground='#263d36')
         ohost_card.pack(fill='x', pady=(0, 10))
-        tk.Label(ohost_card, text='创建在线黑8房间（不限网络，把 6 位房间号发给好友即可一起打）',
-                 font=(FONT, 10, 'bold'), fg=TEXT, bg=CARD).pack(anchor='w', pady=(0, 8))
+        tk.Label(ohost_card, text='创建在线黑8房间（不限网络，支持公开大厅直进或私密房号）',
+                 font=(FONT, 10, 'bold'), fg=TEXT, bg=CARD).pack(anchor='w', pady=(0, 6))
         orow1 = tk.Frame(ohost_card, bg=CARD)
         orow1.pack(fill='x', pady=(0, 6))
         tk.Label(orow1, text='房间名称', font=(FONT, 9), fg=MUTED, bg=CARD).pack(side='left', padx=(0, 8))
         tk.Entry(orow1, textvariable=self.room_var, font=(FONT, 9), bg=BG, fg=TEXT, insertbackground=TEXT,
                  relief='flat', bd=4, width=26).pack(side='left', fill='x', expand=True)
         orow2 = tk.Frame(ohost_card, bg=CARD)
-        orow2.pack(fill='x', pady=(0, 8))
+        orow2.pack(fill='x', pady=(0, 4))
         tk.Checkbutton(
             orow2, text='允许双方开启辅助线（取消勾选则为无辅助竞技局）',
             variable=self.guide_allowed_var,
             font=(FONT, 9), fg=TEXT, bg=CARD, selectcolor=BG,
             activebackground=CARD, activeforeground=TEXT, cursor='hand2',
         ).pack(side='left')
-        self.online_host_btn = Pill(ohost_card, '🌍 创建在线房间（生成 6 位房间号）', self._on_host_online,
-                                    'primary', bold=True, padx=14, pady=7, font_size=9)
+        orow3 = tk.Frame(ohost_card, bg=CARD)
+        orow3.pack(fill='x', pady=(0, 8))
+        self.online_private_var = tk.BooleanVar(self.top, value=False)
+        tk.Checkbutton(
+            orow3, text='🔒 设为私密房间（不公开在大厅，仅凭 6 位房间号才能加入）',
+            variable=self.online_private_var,
+            font=(FONT, 9), fg=GOLD, bg=CARD, selectcolor=BG,
+            activebackground=CARD, activeforeground=GOLD, cursor='hand2',
+        ).pack(side='left')
+        self.online_host_btn = Pill(ohost_card, '🌍 创建在线房间', self._on_host_online,
+                                    'primary', bold=True, padx=14, pady=6, font_size=9)
         self.online_host_btn.pack(anchor='w')
 
-        ojoin_card = tk.Frame(self.online_tab_body, bg=CARD, padx=12, pady=12, highlightthickness=1, highlightbackground='#263d36')
+        ojoin_card = tk.Frame(self.online_tab_body, bg=CARD, padx=12, pady=10, highlightthickness=1, highlightbackground='#263d36')
         ojoin_card.pack(fill='x', pady=(0, 10))
-        tk.Label(ojoin_card, text='输入 6 位房间号加入好友的在线房间（支持选座、观战与表情包聊天）',
-                 font=(FONT, 10, 'bold'), fg=TEXT, bg=CARD).pack(anchor='w', pady=(0, 8))
+        ojoin_hdr = tk.Frame(ojoin_card, bg=CARD)
+        ojoin_hdr.pack(fill='x', pady=(0, 6))
+        tk.Label(ojoin_hdr, text='公开在线房间大厅（直接点击进入，或下方输入私密房间号）',
+                 font=(FONT, 10, 'bold'), fg=TEXT, bg=CARD).pack(side='left')
+        self.online_scan_btn = Pill(ojoin_hdr, '刷新大厅', self._on_scan_online, 'on', padx=12, pady=4)
+        self.online_scan_btn.pack(side='right')
+        self.online_scan_hint_var = tk.StringVar(self.top, value='点击「刷新大厅」查看当前公开的在线房间（不同网络均可直接加入）')
+        tk.Label(ojoin_card, textvariable=self.online_scan_hint_var, font=(FONT, 8), fg=MUTED, bg=CARD,
+                 anchor='w').pack(fill='x', pady=(0, 4))
+
+        self.online_room_list = tk.Listbox(
+            ojoin_card, height=4, width=56, bg=BG, fg=TEXT, selectbackground='#1f5444',
+            selectforeground='#e8f5f0', font=(FONT, 9), relief='flat', highlightthickness=1,
+            highlightbackground='#263d36', activestyle='none',
+        )
+        self.online_room_list.pack(fill='x', pady=(0, 6))
+        self.online_room_list.bind('<Double-Button-1>', lambda event: self._on_join_online_selected())
+
         ojrow = tk.Frame(ojoin_card, bg=CARD)
-        ojrow.pack(fill='x', pady=(0, 8))
-        tk.Label(ojrow, text='房间号', font=(FONT, 9), fg=MUTED, bg=CARD).pack(side='left', padx=(0, 8))
+        ojrow.pack(fill='x')
+        tk.Label(ojrow, text='房间号', font=(FONT, 9), fg=MUTED, bg=CARD).pack(side='left', padx=(0, 6))
         self.room_code_var = tk.StringVar(self.top, value='')
-        code_entry = tk.Entry(ojrow, textvariable=self.room_code_var, font=(NUMBERS, 13, 'bold'),
-                              bg=BG, fg=GOLD, insertbackground=GOLD, relief='flat', bd=5, width=14)
-        code_entry.pack(side='left')
+        code_entry = tk.Entry(ojrow, textvariable=self.room_code_var, font=(NUMBERS, 11, 'bold'),
+                              bg=BG, fg=GOLD, insertbackground=GOLD, relief='flat', bd=4, width=14)
+        code_entry.pack(side='left', fill='x', expand=True)
         code_entry.bind('<Return>', lambda e: self._on_join_online())
-        self.online_join_btn = Pill(ojrow, '加入在线房间', self._on_join_online, 'primary', bold=True, padx=14, pady=6, font_size=9)
-        self.online_join_btn.pack(side='left', padx=(10, 0))
-        tk.Label(ojoin_card, text='国内公网加速节点自动优选（免梯子，不同 Wi-Fi / 手机热点均可畅玩黑8）',
-                 font=(FONT, 8), fg=MUTED, bg=CARD, anchor='w').pack(fill='x')
+        self.online_join_sel_btn = Pill(ojrow, '加入所选', self._on_join_online_selected, 'primary', bold=True, padx=10, pady=5)
+        self.online_join_sel_btn.pack(side='left', padx=(8, 0))
+        self.online_join_btn = Pill(ojrow, '按房号加入', self._on_join_online, 'soft', padx=10, pady=5)
+        self.online_join_btn.pack(side='left', padx=(6, 0))
 
         # --- View B: Room Lobby (Seat selection, Spectator list, Start match, Danmaku) ---
         self.lobby_view = tk.Frame(shell, bg=BG)
@@ -886,6 +914,8 @@ class LanDialog:
             self.online_tab_body.pack(fill='x')
             self.tab_lan_btn.set(kind='soft')
             self.tab_online_btn.set(kind='primary')
+            if not self.get_status().get('role') and not self.has_scanned_online:
+                self._on_scan_online()
         else:
             self.online_tab_body.pack_forget()
             self.lan_tab_body.pack(fill='x')
@@ -935,7 +965,7 @@ class LanDialog:
         if not role:
             self._switch_view('browser')
             if self.browser_tab == 'online':
-                self.status_var.set('当前：在线联机大厅（不同网络通过 6 位房间号即可联机黑8，支持多人选座与观战）')
+                self.status_var.set('当前：在线联机大厅（公开房间点击即进；私密房间输入 6 位房间号即可加入）')
             else:
                 self.status_var.set('当前：局域网大厅（扫描同一 Wi-Fi 下的房间，或切换到「在线房间」跨网联机）')
             self.status_label.configure(fg=MUTED)
@@ -957,7 +987,9 @@ class LanDialog:
             self.status_var.set(f'[{net_tag}] 房间「{room_name}」· {role_label} · {state_label} · {len(members)} 人在线 · {tag}')
             self.status_label.configure(fg=ACCENT if started else GOLD)
             if is_online:
-                self.room_addr_var.set(f'在线房间号: {addr}（把这 6 位数字发给好友即可加入）')
+                is_priv = bool(status.get('is_private') or roster.get('is_private'))
+                vis_tag = '🔒 私密房间 · 仅凭此 6 位房间号加入' if is_priv else '🌐 公开房间 · 已展示在在线大厅，也可凭房号加入'
+                self.room_addr_var.set(f'在线房间号: {addr}（{vis_tag}）')
                 self.copy_btn.set('复制房间号', enabled=bool(addr))
             else:
                 self.room_addr_var.set(f'房间地址: {addr}')
@@ -1067,6 +1099,9 @@ class LanDialog:
         self.top.after(350, self._refresh)
 
     def _refresh_browser(self):
+        if self.browser_tab == 'online':
+            self._refresh_online_browser()
+            return
         rooms = self.scanner.rooms()
         scanning = self.scanner.scanning
         if scanning:
@@ -1094,12 +1129,61 @@ class LanDialog:
                     if room.host_id == selected_id:
                         self.room_list.selection_set(idx)
 
+    def _refresh_online_browser(self):
+        rooms = self.online_scanner.rooms()
+        scanning = self.online_scanner.scanning
+        err = self.online_scanner.last_error
+        if scanning:
+            self.online_scan_btn.set('刷新中…', 'off', enabled=False)
+            self.online_scan_hint_var.set('正在从在线大厅节点拉取公开房间列表，请稍候…')
+        else:
+            self.online_scan_btn.set('刷新大厅', 'on', enabled=True)
+            if err:
+                self.online_scan_hint_var.set(f'在线大厅连接失败：{err}')
+            elif rooms:
+                self.online_scan_hint_var.set(f'当前在线大厅共有 {len(rooms)} 个公开房间（双击或点「加入所选」直接进入）')
+            elif self.has_scanned_online:
+                self.online_scan_hint_var.set('当前暂无公开在线房间：可直接创建公开房间，或在下方输入好友的私密 6 位房间号')
+        if rooms != self.online_discovered or self.online_room_list.size() == 0:
+            selected = self.online_room_list.curselection()
+            selected_code = (
+                self.online_discovered[selected[0]].code
+                if (selected and selected[0] < len(self.online_discovered))
+                else None
+            )
+            self.online_discovered = rooms
+            self.online_room_list.delete(0, 'end')
+            if not rooms:
+                placeholder = (
+                    '  正在刷新在线大厅公开房间…'
+                    if scanning
+                    else '  暂无公开在线房间（点击右上角「刷新大厅」，或在下方输入 6 位房间号加入私密房间）'
+                )
+                self.online_room_list.insert('end', placeholder)
+            else:
+                for idx, room in enumerate(rooms):
+                    guide_str = '允许辅助线' if room.guide_allowed else '禁用辅助线'
+                    stage = '对战中(可观战)' if room.started else '等待入座'
+                    self.online_room_list.insert(
+                        'end',
+                        f'  🌐 {room.room} [房号 {room.code}] · 房主 {room.host_name} · {room.members}人 · {stage} · {guide_str}',
+                    )
+                    if room.code == selected_code:
+                        self.online_room_list.selection_set(idx)
+
     def _on_scan(self):
         self.has_scanned = True
         self.scanner.scan_now()
         if hasattr(self, 'scan_btn'):
             self.scan_btn.set('扫描中…', 'off', enabled=False)
             self.scan_hint_var.set('正在主动探测同一 Wi-Fi / 局域网网段，请稍候约 1 秒…')
+
+    def _on_scan_online(self):
+        self.has_scanned_online = True
+        self.online_scanner.scan_now()
+        if hasattr(self, 'online_scan_btn'):
+            self.online_scan_btn.set('刷新中…', 'off', enabled=False)
+            self.online_scan_hint_var.set('正在从在线大厅节点拉取公开房间列表，请稍候…')
 
     def _on_host(self):
         name = self.room_var.get().strip() or default_room_name()
@@ -1112,33 +1196,47 @@ class LanDialog:
         if not cb:
             return
         name = self.room_var.get().strip() or default_room_name()
+        is_private = bool(self.online_private_var.get())
         self.online_host_btn.set('正在连接在线节点…', 'off', enabled=False)
         self.top.update()
         try:
-            ok, message = cb(name, bool(self.guide_allowed_var.get()))
+            ok, message = cb(name, bool(self.guide_allowed_var.get()), is_private)
         finally:
             if self.alive():
-                self.online_host_btn.set('🌍 创建在线房间（生成 6 位房间号）', 'primary', enabled=True)
+                self.online_host_btn.set('🌍 创建在线房间', 'primary', enabled=True)
         if not ok and self.alive():
             messagebox.showerror('创建在线房间失败', message, parent=self.top)
 
-    def _on_join_online(self):
+    def _join_online_code(self, code: str):
         cb = self.callbacks.get('join_online')
         if not cb:
             return
-        code = self.room_code_var.get().strip()
-        if not code:
-            messagebox.showinfo('加入在线房间', '请输入房主发给你的 6 位数字房间号。', parent=self.top)
-            return
-        self.online_join_btn.set('正在加入…', 'off', enabled=False)
+        self.online_join_btn.set('加入中…', 'off', enabled=False)
+        self.online_join_sel_btn.set('加入中…', 'off', enabled=False)
         self.top.update()
         try:
             ok, message = cb(code)
         finally:
             if self.alive():
-                self.online_join_btn.set('加入在线房间', 'primary', enabled=True)
+                self.online_join_btn.set('按房号加入', 'soft', enabled=True)
+                self.online_join_sel_btn.set('加入所选', 'primary', enabled=True)
         if not ok and self.alive():
             messagebox.showerror('加入在线房间失败', message, parent=self.top)
+
+    def _on_join_online_selected(self):
+        selected = self.online_room_list.curselection()
+        if not selected or not self.online_discovered or selected[0] >= len(self.online_discovered):
+            messagebox.showinfo('加入在线房间', '请先在公开大厅列表中选择一个房间，或在下方输入 6 位房间号加入。', parent=self.top)
+            return
+        room = self.online_discovered[selected[0]]
+        self._join_online_code(room.code)
+
+    def _on_join_online(self):
+        code = self.room_code_var.get().strip()
+        if not code:
+            messagebox.showinfo('加入在线房间', '请输入房主发给你的 6 位数字房间号，或在上方公开大厅列表中直接双击房间加入。', parent=self.top)
+            return
+        self._join_online_code(code)
 
     def _on_copy_addr(self):
         status = self.get_status()
@@ -1219,6 +1317,8 @@ class LanDialog:
         self._switch_view('browser')
         if self.browser_tab == 'lan':
             self._on_scan()
+        else:
+            self._on_scan_online()
 
     def sync_chat(self, entries: list[dict]):
         if self.alive() and self.lobby_chat_view is not None:
@@ -1229,6 +1329,7 @@ class LanDialog:
 
     def close(self):
         self.scanner.close()
+        self.online_scanner.close()
         if self.alive():
             self.top.destroy()
         self.top = None

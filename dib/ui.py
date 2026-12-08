@@ -760,7 +760,8 @@ class DesktopBilliardsApp:
 
     def get_lan_status(self):
         if self.lan_session is None or self.mode != MODE_8BALL_LAN:
-            return {'role': '', 'connected': False, 'address': '', 'guide_allowed': True, 'is_online': False, 'roster': {}}
+            return {'role': '', 'connected': False, 'address': '', 'guide_allowed': True,
+                    'is_online': False, 'is_private': False, 'roster': {}}
         addr = self.lan_session.address_text
         if self.lan_session.role == 'guest' and self.lan_session.peer_address:
             addr = f'{self.lan_session.peer_address[0]}:{self.lan_session.peer_address[1]}'
@@ -770,6 +771,7 @@ class DesktopBilliardsApp:
             'address': addr,
             'guide_allowed': self.lan_guide_allowed,
             'is_online': bool(getattr(self.lan_session, 'is_online', False)),
+            'is_private': bool(getattr(self.lan_session, 'is_private', False)),
             'roster': self.lan_session.room_snapshot(),
         }
 
@@ -811,9 +813,9 @@ class DesktopBilliardsApp:
         self._attach_room_session(session, session.guide_allowed)
         return True, ''
 
-    def start_online_host(self, room, guide_allowed):
+    def start_online_host(self, room, guide_allowed, is_private=False):
         session = OnlineSession('host', room=room, nickname=self.nickname, avatar=self.avatar,
-                                guide_allowed=guide_allowed)
+                                guide_allowed=guide_allowed, is_private=bool(is_private))
         try:
             session.start_host()
         except (OSError, ValueError, RuntimeError) as exc:

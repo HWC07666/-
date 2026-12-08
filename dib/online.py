@@ -15,6 +15,7 @@ import struct
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 
 from .lan import default_room_name
 from .profile import DEFAULT_AVATAR, sanitize_avatar
@@ -26,7 +27,20 @@ DEFAULT_ONLINE_RELAYS: tuple[tuple[str, int], ...] = (
 )
 
 TOPIC_PREFIX = 'moyu_billiards_v1/r'
+LOBBY_TOPIC_PREFIX = 'moyu_billiards_v1/lobby'
 MAX_MQTT_PACKET = 524288  # 512 KB (fits animated GIF stickers comfortably)
+
+
+@dataclass(frozen=True)
+class OnlineRoom:
+    """A public cross-network room advertised in the Online Lobby."""
+    code: str
+    room: str
+    host_name: str
+    members: int
+    started: bool
+    guide_allowed: bool
+    broker: str = ''
 
 
 def generate_room_code() -> str:
@@ -77,9 +91,22 @@ def _encode_utf8(text: str) -> bytes:
     return struct.pack('!H', len(raw)) + raw
 
 
-def _mqtt_connect_packet(client_id: str, keepalive: int = 30) -> bytes:
-    var_hdr = _encode_utf8('MQTT') + bytes([4, 0x02]) + struct.pack('!H', keepalive)
+def _mqtt_connect_packet(
+    client_id: str,
+    keepalive: int = 30,
+    *,
+    will_topic: str = '',
+    will_payload: bytes = b'',
+    will_retain: bool = False,
+) -> bytes:
+    flags = 0x02  # Clean Session
     payload = _encode_utf8(client_id)
+    if will_topic:
+        flags |= 0x04  # Will Flag (QoS 0)
+        if will_retain:
+            flags |= 0x20  # Will Retain
+        payload += _encode_utf8(will_topic) + struct.pack('!H', len(will_payload)) + will_payload
+    var_hdr = _encode_utf8('MQTT') + bytes([4, flags]) + struct.pack('!H', keepalive)
     body = var_hdr + payload
     return bytes([0x10]) + _encode_remaining_length(len(body)) + body
 
@@ -89,9 +116,15 @@ def _mqtt_subscribe_packet(packet_id: int, topic: str) -> bytes:
     return bytes([0x82]) + _encode_remaining_length(len(body)) + body
 
 
-def _mqtt_publish_packet(topic: str, payload: bytes) -> bytes:
+def _mqtt_unsubscribe_packet(packet_id: int, topic: str) -> bytes:
+    body = struct.pack('!H', packet_id) + _encode_utf8(topic)
+    return bytes([0xA2]) + _encode_remaining_length(len(body)) + body
+
+
+def _mqtt_publish_packet(topic: str, payload: bytes, *, retain: bool = False) -> bytes:
     body = _encode_utf8(topic) + payload
-    return bytes([0x30]) + _encode_remaining_length(len(body)) + body
+    hdr = 0x31 if retain else 0x30
+    return bytes([hdr]) + _encode_remaining_length(len(body)) + body
 
 
 def _mqtt_pingreq_packet() -> bytes:
@@ -105,9 +138,20 @@ def _mqtt_disconnect_packet() -> bytes:
 class _MiniMqttClient:
     """Tiny stdlib-only MQTT 3.1.1 QoS-0 client with non-blocking recv parser."""
 
-    def __init__(self, client_id: str, keepalive: int = 30):
+    def __init__(
+        self,
+        client_id: str,
+        keepalive: int = 30,
+        *,
+        will_topic: str = '',
+        will_payload: bytes = b'',
+        will_retain: bool = False,
+    ):
         self.client_id = client_id
         self.keepalive = keepalive
+        self.will_topic = will_topic
+        self.will_payload = will_payload
+        self.will_retain = will_retain
         self._sock: socket.socket | None = None
         self._send_lock = threading.Lock()
         self._buf = bytearray()
@@ -122,7 +166,13 @@ class _MiniMqttClient:
                 sock = socket.create_connection((host, port), timeout=timeout)
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 sock.settimeout(timeout)
-                sock.sendall(_mqtt_connect_packet(self.client_id, self.keepalive))
+                sock.sendall(_mqtt_connect_packet(
+                    self.client_id,
+                    self.keepalive,
+                    will_topic=self.will_topic,
+                    will_payload=self.will_payload,
+                    will_retain=self.will_retain,
+                ))
                 # Read CONNACK (4 bytes: 0x20 0x02 flags rc)
                 ack = self._recv_exact(sock, 4)
                 if len(ack) < 4 or ack[0] != 0x20 or ack[3] != 0:
@@ -155,8 +205,13 @@ class _MiniMqttClient:
         self._next_pid = (self._next_pid % 65535) + 1
         self._send_raw(_mqtt_subscribe_packet(pid, topic))
 
-    def publish(self, topic: str, payload: bytes) -> bool:
-        return self._send_raw(_mqtt_publish_packet(topic, payload))
+    def unsubscribe(self, topic: str):
+        pid = self._next_pid
+        self._next_pid = (self._next_pid % 65535) + 1
+        self._send_raw(_mqtt_unsubscribe_packet(pid, topic))
+
+    def publish(self, topic: str, payload: bytes, *, retain: bool = False) -> bool:
+        return self._send_raw(_mqtt_publish_packet(topic, payload, retain=retain))
 
     def ping(self) -> bool:
         return self._send_raw(_mqtt_pingreq_packet())
@@ -258,6 +313,7 @@ class OnlineSession:
         nickname: str = '',
         avatar: str = DEFAULT_AVATAR,
         guide_allowed: bool = True,
+        is_private: bool = False,
         relay_spec: str = '',
     ):
         self.role = role  # 'host' or 'guest'
@@ -267,6 +323,7 @@ class OnlineSession:
         self.room = room or default_room_name()
         self.room_code = room_code or (generate_room_code() if role == 'host' else '')
         self.guide_allowed = bool(guide_allowed)
+        self.is_private = bool(is_private)
         self.relay_spec = relay_spec
         self.host_id = uuid.uuid4().hex[:10]
         self.client_id = 'host' if role == 'host' else uuid.uuid4().hex[:8]
@@ -302,6 +359,10 @@ class OnlineSession:
         return f'{TOPIC_PREFIX}/{self.room_code}/h2c'
 
     @property
+    def _topic_lobby(self) -> str:
+        return f'{LOBBY_TOPIC_PREFIX}/{self.room_code}'
+
+    @property
     def connected(self) -> bool:
         if self._stop.is_set() or self._mqtt is None:
             return False
@@ -329,6 +390,7 @@ class OnlineSession:
             'room': room,
             'room_code': self.room_code,
             'is_online': True,
+            'is_private': self.is_private,
             'guide_allowed': guide,
             'match_started': started,
             'seats': seats,
@@ -341,11 +403,35 @@ class OnlineSession:
         return {
             'type': 'room_update',
             'room': snap['room'],
+            'is_private': snap['is_private'],
             'guide_allowed': snap['guide_allowed'],
             'match_started': snap['match_started'],
             'seats': snap['seats'],
             'members': snap['members'],
         }
+
+    def _publish_lobby_ad(self, *, clear: bool = False):
+        """Advertise (or withdraw) this public online room via MQTT retained message."""
+        if self.role != 'host' or self.is_private:
+            return
+        mqtt = self._mqtt
+        if mqtt is None or not self.room_code:
+            return
+        if clear:
+            mqtt.publish(self._topic_lobby, b'', retain=True)
+            return
+        with self._state_lock:
+            payload = {
+                'code': self.room_code,
+                'room': self.room[:32],
+                'host_name': self.nickname[:16],
+                'members': len(self._members),
+                'started': self._match_started,
+                'guide_allowed': self.guide_allowed,
+                'ts': int(time.time()),
+            }
+        raw = json.dumps(payload, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+        mqtt.publish(self._topic_lobby, raw, retain=True)
 
     # -- public controls (identical to LanSession) -------------------------
     def set_profile(self, name: str | None = None, avatar: str | None = None):
@@ -361,6 +447,7 @@ class OnlineSession:
             msg = self._room_update_msg()
             self.send(msg)
             self.inbox.put(msg)
+            self._publish_lobby_ad()
         else:
             self.send({'type': 'profile', 'name': self.nickname, 'avatar': self.avatar})
 
@@ -392,6 +479,7 @@ class OnlineSession:
         self.send(msg)
         self.inbox.put(msg)
         self.inbox.put({'type': '_start_match'})
+        self._publish_lobby_ad()
         return True
 
     def request_return_lobby(self):
@@ -403,6 +491,7 @@ class OnlineSession:
         self.send(msg)
         self.inbox.put(msg)
         self.inbox.put({'type': '_return_lobby'})
+        self._publish_lobby_ad()
 
     def send_danmaku(self, text: str) -> bool:
         cleaned = ' '.join((text or '').splitlines()).strip()[:60]
@@ -433,11 +522,17 @@ class OnlineSession:
     def start_host(self):
         if not self.room_code:
             self.room_code = generate_room_code()
-        mqtt = _MiniMqttClient(f'moyu-h-{self.host_id}-{uuid.uuid4().hex[:4]}')
+        mqtt = _MiniMqttClient(
+            f'moyu-h-{self.host_id}-{uuid.uuid4().hex[:4]}',
+            will_topic='' if self.is_private else self._topic_lobby,
+            will_payload=b'',
+            will_retain=True,
+        )
         broker = mqtt.connect(parse_relay_spec(self.relay_spec))
         mqtt.subscribe(self._topic_c2h)
         self._mqtt = mqtt
         self.broker_label = f'{broker[0]}:{broker[1]}'
+        self._publish_lobby_ad()
         self._start_loops()
 
     def connect_guest(self, room_code: str, timeout: float = 5.0):
@@ -544,6 +639,7 @@ class OnlineSession:
     def _recv_loop(self):
         last_ping = time.monotonic()
         last_hb = time.monotonic()
+        last_ad = time.monotonic()
         try:
             while not self._stop.is_set() and self._mqtt is not None:
                 now = time.monotonic()
@@ -557,6 +653,9 @@ class OnlineSession:
                 elif self.role == 'host' and now - last_hb >= 5.0:
                     self._prune_stale_guests(now)
                     last_hb = now
+                if self.role == 'host' and not self.is_private and now - last_ad >= 20.0:
+                    self._publish_lobby_ad()
+                    last_ad = now
 
                 try:
                     packets = self._mqtt.poll_messages()
@@ -608,6 +707,7 @@ class OnlineSession:
         roster = self._room_update_msg()
         self.send(roster)
         self.inbox.put(roster)
+        self._publish_lobby_ad()
         self.inbox.put({'type': '_peer_left', 'client_id': cid, 'name': dropped_name, 'was_seated': was_seated})
 
     def _handle_host_message(self, cid: str, msg: dict):
@@ -644,6 +744,7 @@ class OnlineSession:
             roster = self._room_update_msg()
             self._enqueue_publish(roster)
             self.inbox.put(roster)
+            self._publish_lobby_ad()
             if is_new:
                 self.inbox.put({'type': '_connected', 'addr': (self.room_code, 0),
                                 'client_id': cid, 'peer_name': guest_name})
@@ -710,6 +811,8 @@ class OnlineSession:
             with self._state_lock:
                 if msg.get('room'):
                     self.room = str(msg['room'])
+                if 'is_private' in msg:
+                    self.is_private = bool(msg.get('is_private'))
                 self.guide_allowed = bool(msg.get('guide_allowed', self.guide_allowed))
                 self._match_started = bool(msg.get('match_started', False))
                 seats = msg.get('seats')
@@ -805,6 +908,8 @@ class OnlineSession:
             return
         try:
             if self._mqtt is not None:
+                if self.role == 'host' and not self.is_private:
+                    self._publish_lobby_ad(clear=True)
                 topic = self._topic_h2c if self.role == 'host' else self._topic_c2h
                 bye = {'type': 'bye'} if self.role == 'host' else {'type': 'bye', '_from': self.client_id}
                 self._mqtt.publish(topic, json.dumps(bye, separators=(',', ':')).encode('utf-8'))
@@ -823,3 +928,172 @@ class OnlineSession:
             if t.is_alive() and t is not threading.current_thread():
                 t.join(0.6)
         self._threads.clear()
+
+
+class OnlineScanner:
+    """Live browser for public cross-network Online rooms via MQTT retained lobby topics."""
+
+    def __init__(self, relay_spec: str = ''):
+        self.relay_spec = relay_spec
+        self._lock = threading.Lock()
+        self._rooms: dict[str, tuple[OnlineRoom, float]] = {}
+        self._stop = threading.Event()
+        self._rescan = threading.Event()
+        self._scanning = False
+        self._last_error = ''
+        self._broker_label = ''
+        self._mqtt: _MiniMqttClient | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def scanning(self) -> bool:
+        with self._lock:
+            return self._scanning
+
+    @property
+    def last_error(self) -> str:
+        with self._lock:
+            return self._last_error
+
+    def start(self):
+        """No-op until :meth:`scan_now` is called so LAN-only users don't open internet sockets."""
+        return
+
+    def scan_now(self):
+        if self._stop.is_set():
+            return
+        with self._lock:
+            self._scanning = True
+            self._last_error = ''
+        self._rescan.set()
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._loop, name='Moyu-Online-LobbyScan', daemon=True)
+            self._thread.start()
+
+    def _loop(self):
+        lobby_filter = f'{LOBBY_TOPIC_PREFIX}/+'
+        last_ping = 0.0
+        scan_until = 0.0
+        while not self._stop.is_set():
+            # Connect lazily if not currently connected
+            mqtt = self._mqtt
+            if mqtt is None:
+                if not self._rescan.wait(0.25):
+                    continue
+                if self._stop.is_set():
+                    break
+                self._rescan.clear()
+                mqtt = _MiniMqttClient(f'moyu-scan-{uuid.uuid4().hex[:8]}')
+                try:
+                    broker = mqtt.connect(parse_relay_spec(self.relay_spec), timeout=4.0)
+                    if self._stop.is_set():
+                        mqtt.close()
+                        break
+                    mqtt.subscribe(lobby_filter)
+                    self._mqtt = mqtt
+                    with self._lock:
+                        self._broker_label = f'{broker[0]}:{broker[1]}'
+                        self._last_error = ''
+                    last_ping = time.monotonic()
+                    scan_until = last_ping + 0.9
+                except OSError as exc:
+                    mqtt.close()
+                    with self._lock:
+                        self._scanning = False
+                        self._last_error = str(exc)
+                    continue
+
+            now = time.monotonic()
+            if self._rescan.is_set():
+                self._rescan.clear()
+                try:
+                    # Re-subscribing forces the MQTT broker to replay all retained lobby rooms
+                    mqtt.unsubscribe(lobby_filter)
+                    mqtt.subscribe(lobby_filter)
+                    scan_until = now + 0.8
+                except OSError:
+                    mqtt.close()
+                    if self._mqtt is mqtt:
+                        self._mqtt = None
+                    continue
+
+            if now - last_ping >= 14.0:
+                if not mqtt.ping():
+                    mqtt.close()
+                    if self._mqtt is mqtt:
+                        self._mqtt = None
+                    continue
+                last_ping = now
+
+            try:
+                packets = mqtt.poll_messages()
+            except (EOFError, OSError):
+                mqtt.close()
+                if self._mqtt is mqtt:
+                    self._mqtt = None
+                with self._lock:
+                    self._scanning = False
+                continue
+
+            prefix = f'{LOBBY_TOPIC_PREFIX}/'
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            for topic, payload in packets:
+                if not topic.startswith(prefix):
+                    continue
+                code = topic[len(prefix):].strip()
+                if not code or '/' in code or not code.isdigit():
+                    continue
+                if not payload:
+                    with self._lock:
+                        self._rooms.pop(code, None)
+                    continue
+                try:
+                    info = json.loads(payload.decode('utf-8'))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(info, dict):
+                    continue
+                ts = info.get('ts')
+                if isinstance(ts, (int, float)) and abs(now_wall - float(ts)) > 120.0:
+                    # Stale zombie retained entry from a crashed host
+                    with self._lock:
+                        self._rooms.pop(code, None)
+                    continue
+                room = OnlineRoom(
+                    code=str(info.get('code') or code),
+                    room=str(info.get('room') or f'在线房间 {code}')[:32],
+                    host_name=str(info.get('host_name') or '房主')[:16],
+                    members=max(1, int(info.get('members') or 1)),
+                    started=bool(info.get('started', False)),
+                    guide_allowed=bool(info.get('guide_allowed', True)),
+                    broker=self._broker_label,
+                )
+                with self._lock:
+                    self._rooms[code] = (room, now_mono)
+
+            if scan_until and now_mono >= scan_until:
+                scan_until = 0.0
+                with self._lock:
+                    self._scanning = False
+
+    def rooms(self) -> list[OnlineRoom]:
+        cutoff = time.monotonic() - 95.0
+        with self._lock:
+            fresh = {code: item for code, item in self._rooms.items() if item[1] >= cutoff}
+            self._rooms = fresh
+            result = [item[0] for item in fresh.values()]
+        result.sort(key=lambda r: (r.started, -r.members, r.room, r.code))
+        return result
+
+    def close(self):
+        self._stop.set()
+        self._rescan.set()
+        mqtt = self._mqtt
+        self._mqtt = None
+        if mqtt is not None:
+            mqtt.close()
+        t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(0.6)
+        self._thread = None

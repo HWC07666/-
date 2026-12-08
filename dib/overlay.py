@@ -369,17 +369,18 @@ class TablePointer:
                     shot_power = max(MIN_SHOT_CHARGE, power)
                     if game.lan_role == 'guest' and lan_sender is not None:
                         dx, dy = game.aim[0], game.aim[1]
+                        hdx, hdy = game.screen_aim_to_host_aim(dx, dy)
                         sx, sy = game.spin[0], game.spin[1]
                         lan_sender({
                             'type': 'shoot',
-                            'dx': dx,
-                            'dy': dy,
+                            'dx': hdx,
+                            'dy': hdy,
                             'power': shot_power,
                             'spin': [sx, sy],
                         })
                         if online_sim:
-                            # 0ms client-side prediction: strike & roll locally immediately without waiting 2x RTT!
-                            game.start_guest_shot(dx, dy, shot_power, (sx, sy), shots=game.shots + 1)
+                            # 0ms client-side prediction in Host's congruent aspect space!
+                            game.start_guest_shot(hdx, hdy, shot_power, (sx, sy), shots=game.shots + 1, is_host_space=True)
                         else:
                             game.state = 'stroke'
                             game.charge = 0.0
@@ -1377,6 +1378,7 @@ class BilliardsOverlay:
                         float(shot_msg.get('power', 0.3)),
                         shot_msg.get('spin'),
                         shots=incoming_shots,
+                        is_host_space=True,
                     )
         if session.role == 'guest' and getattr(self, '_pending_guest_state', None) is not None:
             msg = self._pending_guest_state
@@ -1481,10 +1483,11 @@ class BilliardsOverlay:
                 round(self.table.spin[1], 2),
             )
             if key != self.last_guest_aim_key:
+                hdx, hdy = self.table.screen_aim_to_host_aim(key[0], key[1])
                 session.send({
                     'type': 'aim',
-                    'dx': key[0],
-                    'dy': key[1],
+                    'dx': round(hdx, 5),
+                    'dy': round(hdy, 5),
                     'charge': key[2],
                     'spin': [key[3], key[4]],
                 })

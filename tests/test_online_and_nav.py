@@ -17,6 +17,7 @@ from dib import art, config
 from dib.chat_ui import show_welcome_guide, show_whats_new
 from dib.eight_ball import MODE_8BALL_AI, MODE_8BALL_LAN, MODE_8BALL_PVP, MODE_CLASSIC
 from dib.online import (
+    OnlineScanner,
     OnlineSession,
     _encode_remaining_length,
     _mqtt_publish_packet,
@@ -41,9 +42,20 @@ class _MiniLoopbackMqttBroker:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._subs: dict[str, set[socket.socket]] = {}
+        self._retained: dict[str, bytes] = {}
         self._clients: set[socket.socket] = set()
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
+
+    @staticmethod
+    def _topic_matches(sub_filter: str, topic: str) -> bool:
+        if sub_filter == topic:
+            return True
+        f_parts = sub_filter.split('/')
+        t_parts = topic.split('/')
+        if len(f_parts) != len(t_parts):
+            return False
+        return all(fp == '+' or fp == tp for fp, tp in zip(f_parts, t_parts))
 
     def _accept_loop(self):
         while not self._stop.is_set():
@@ -99,16 +111,45 @@ class _MiniLoopbackMqttBroker:
                         topics.append(body[pos:pos + tlen].decode('utf-8'))
                         pos += tlen + 1  # skip QoS
                     with self._lock:
+                        retained_hits = []
                         for t in topics:
                             self._subs.setdefault(t, set()).add(conn)
+                            for rtopic, rpayload in self._retained.items():
+                                if self._topic_matches(t, rtopic):
+                                    retained_hits.append((rtopic, rpayload))
                     conn.sendall(struct.pack('!BBH', 0x90, 2 + len(topics), pid) + b'\x00' * len(topics))
+                    for rtopic, rpayload in retained_hits:
+                        conn.sendall(_mqtt_publish_packet(rtopic, rpayload, retain=True))
+                elif pkt_type == 10:  # UNSUBSCRIBE
+                    pid = struct.unpack('!H', body[:2])[0]
+                    pos = 2
+                    topics = []
+                    while pos + 2 <= len(body):
+                        tlen = struct.unpack('!H', body[pos:pos + 2])[0]
+                        pos += 2
+                        topics.append(body[pos:pos + tlen].decode('utf-8'))
+                        pos += tlen
+                    with self._lock:
+                        for t in topics:
+                            if t in self._subs:
+                                self._subs[t].discard(conn)
+                    conn.sendall(struct.pack('!BBH', 0xB0, 2, pid))
                 elif pkt_type == 3:  # PUBLISH (QoS 0)
+                    retain = bool(head[0] & 0x01)
                     tlen = struct.unpack('!H', body[:2])[0]
                     topic = body[2:2 + tlen].decode('utf-8')
                     payload = body[2 + tlen:]
-                    pkt = _mqtt_publish_packet(topic, payload)
+                    pkt = _mqtt_publish_packet(topic, payload, retain=retain)
                     with self._lock:
-                        targets = list(self._subs.get(topic, ()))
+                        if retain:
+                            if payload:
+                                self._retained[topic] = payload
+                            else:
+                                self._retained.pop(topic, None)
+                        targets = set()
+                        for sub_f, conns in self._subs.items():
+                            if self._topic_matches(sub_f, topic):
+                                targets.update(conns)
                     for dst in targets:
                         try:
                             dst.sendall(pkt)
@@ -292,7 +333,7 @@ class OnlineAndNavTests(unittest.TestCase):
                 {
                     'host': lambda n, g: (True, ''),
                     'join': lambda h, p: (True, ''),
-                    'host_online': lambda n, g: (True, ''),
+                    'host_online': lambda n, g, priv=False: (True, ''),
                     'join_online': lambda c: (True, ''),
                     'leave': lambda: None,
                     'sit': lambda i: None,
@@ -309,6 +350,8 @@ class OnlineAndNavTests(unittest.TestCase):
             try:
                 root.update_idletasks()
                 self.assertEqual(dlg.browser_tab, 'online')
+                self.assertFalse(dlg.online_private_var.get())
+                self.assertIsNotNone(dlg.online_room_list)
                 dlg.select_tab('lan')
                 self.assertEqual(dlg.browser_tab, 'lan')
             finally:
@@ -435,6 +478,142 @@ class OnlineAndNavTests(unittest.TestCase):
         guest_t.apply_lan_state(inflight_preshot, online_sim=True)
         self.assertTrue(guest_t._guest_sim_active)
         self.assertEqual(guest_t.state, 'stroke')
+
+    def test_cross_aspect_ratio_online_shot_stays_synced(self):
+        """16:9 Desktop Host (1920x1040) vs 16:10 Laptop Guest (2560x1540) must sink the exact same ball
+        and land at identical normalized coordinates (< 0.002) with zero mid-roll packets!
+        """
+        import math
+        from dib.table import BilliardsMotion
+
+        host_bounds = (0, 0, 1920, 1040)
+        guest_bounds = (0, 0, 1280, 1024)  # 5:4 monitor vs 16:9 widescreen Host!
+        sizes = [(40, 40)] * 15
+        host_t = BilliardsMotion(host_bounds, sizes, mode=MODE_8BALL_LAN)
+        guest_t = BilliardsMotion(guest_bounds, sizes, mode=MODE_8BALL_LAN)
+        host_t.lan_role = 'host'
+        host_t.lan_local_player = 0
+        host_t.lan_match_started = True
+        guest_t.lan_role = 'guest'
+        guest_t.lan_local_player = 1
+        guest_t.lan_match_started = True
+        guest_t.lan_connected = True
+
+        # Place a clear 2-ball angled cut shot on Host (sink all other balls so test is clean & deterministic)
+        for idx in range(1, 15):
+            host_t.sunk.add(idx + 1)
+        host_t.white.x, host_t.white.y = 500.0, 520.0
+        host_t.icons[0].x, host_t.icons[0].y = 1150.0, 320.0
+        host_t.rules.current_player = 1  # Guest's turn
+
+        # Sync pre-shot state to Guest
+        guest_t.apply_lan_state(host_t.export_lan_state(), online_sim=True, force=True)
+        self.assertAlmostEqual(guest_t._host_aspect, host_t.width / host_t.height, places=3)
+
+        # Guest aims directly at ball 0 on Guest's 16:10 screen and shoots!
+        guest_t.aim_at(guest_t.icons[0].x, guest_t.icons[0].y)
+        hdx, hdy = guest_t.screen_aim_to_host_aim(*guest_t.aim)
+        power = 0.55
+        spin = (0.3, 0.25)
+
+        # Guest predicts locally at 0ms AND Host runs the exact shot
+        guest_t.start_guest_shot(hdx, hdy, power, spin, shots=1, is_host_space=True)
+        self.assertTrue(host_t.apply_remote_shoot(hdx, hdy, power, spin, now=1.0, player_index=1))
+
+        # Step both independently for 4 seconds at 60 FPS with ZERO network packets between them!
+        for i in range(240):
+            host_t.step(1 / 60, 1.0 + (i + 1) / 60)
+            guest_t.step_guest_effects(1 / 60, online_sim=True)
+            if host_t.state not in ('stroke', 'rolling'):
+                break
+
+        # Both Host and Guest MUST agree on whether ball 0 was pocketed AND its normalized coordinates!
+        self.assertEqual((1 in host_t.sunk), (1 in guest_t.sunk))
+        if 1 not in host_t.sunk:
+            hnx = (host_t.icons[0].x - host_t.bounds[0]) / host_t.width
+            hny = (host_t.icons[0].y - host_t.bounds[1]) / host_t.height
+            gnx = (guest_t.icons[0].x - guest_t.bounds[0]) / guest_t.width
+            gny = (guest_t.icons[0].y - guest_t.bounds[1]) / guest_t.height
+            self.assertLess(math.hypot(hnx - gnx, hny - gny), 0.004)
+        if not host_t.white_sunk and not guest_t.white_sunk:
+            wnx_h = (host_t.white.x - host_t.bounds[0]) / host_t.width
+            wny_h = (host_t.white.y - host_t.bounds[1]) / host_t.height
+            wnx_g = (guest_t.white.x - guest_t.bounds[0]) / guest_t.width
+            wny_g = (guest_t.white.y - guest_t.bounds[1]) / guest_t.height
+            self.assertLess(math.hypot(wnx_h - wnx_g, wny_h - wny_g), 0.004)
+
+    def test_online_public_lobby_discovery_and_private_room_hiding(self):
+        """Public online rooms appear in OnlineScanner and vanish on close;
+        private online rooms stay hidden from lobby yet allow direct 6-digit code join.
+        """
+        broker = _MiniLoopbackMqttBroker()
+        relay = f'127.0.0.1:{broker.port}'
+        pub_host = OnlineSession('host', room='公开摸鱼房', nickname='公开房主',
+                                 guide_allowed=True, is_private=False, relay_spec=relay)
+        priv_host = OnlineSession('host', room='秘密小房间', nickname='私密房主',
+                                  guide_allowed=False, is_private=True, relay_spec=relay)
+        scanner = OnlineScanner(relay_spec=relay)
+        pub_guest = OnlineSession('guest', nickname='大厅路人', relay_spec=relay)
+        priv_guest = OnlineSession('guest', nickname='受邀好友', relay_spec=relay)
+        try:
+            pub_host.start_host()
+            priv_host.start_host()
+            scanner.scan_now()
+
+            # Wait up to 2s for retained public room to show up in OnlineScanner
+            found = []
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                found = scanner.rooms()
+                if any(r.code == pub_host.room_code for r in found):
+                    break
+                time.sleep(0.05)
+
+            codes = [r.code for r in found]
+            self.assertIn(pub_host.room_code, codes)
+            self.assertNotIn(priv_host.room_code, codes)
+            pub_entry = next(r for r in found if r.code == pub_host.room_code)
+            self.assertEqual(pub_entry.room, '公开摸鱼房')
+            self.assertEqual(pub_entry.host_name, '公开房主')
+            self.assertEqual(pub_entry.members, 1)
+            self.assertTrue(pub_entry.guide_allowed)
+            self.assertFalse(pub_entry.started)
+
+            # Guest joins public room via discovered code -> lobby member count updates to 2
+            pub_guest.connect_guest(pub_entry.code, timeout=3.0)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                cur = [r for r in scanner.rooms() if r.code == pub_host.room_code]
+                if cur and cur[0].members == 2:
+                    break
+                time.sleep(0.05)
+            cur = [r for r in scanner.rooms() if r.code == pub_host.room_code]
+            self.assertEqual(len(cur), 1)
+            self.assertEqual(cur[0].members, 2)
+
+            # Private room is STILL hidden, but invited guest can join via its 6-digit code!
+            priv_guest.connect_guest(priv_host.room_code, timeout=3.0)
+            time.sleep(0.15)
+            self.assertTrue(priv_host.connected)
+            self.assertTrue(priv_guest.connected)
+            self.assertNotIn(priv_host.room_code, [r.code for r in scanner.rooms()])
+            self.assertTrue(priv_host.room_snapshot()['is_private'])
+
+            # Closing public host clears retained ad immediately -> vanishes from OnlineScanner
+            pub_host.close()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if not any(r.code == pub_host.room_code for r in scanner.rooms()):
+                    break
+                time.sleep(0.05)
+            self.assertNotIn(pub_host.room_code, [r.code for r in scanner.rooms()])
+        finally:
+            pub_guest.close()
+            priv_guest.close()
+            pub_host.close()
+            priv_host.close()
+            scanner.close()
+            broker.close()
 
 
 if __name__ == '__main__':

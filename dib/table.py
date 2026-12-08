@@ -160,6 +160,8 @@ class BilliardsMotion:
         self._guest_extrap_age = 0.0
         self._build_layout()
         self.last_shot_info = None
+        self._host_aspect = None
+        self._phys_accum = 0.0
         self._guest_sim_active = False
         self._guest_sim_shots = -1
         self._guest_settle_targets = {}
@@ -237,6 +239,8 @@ class BilliardsMotion:
             self.custom_player_names = list(player_names)
         self._build_layout()
         self.last_shot_info = None
+        self._host_aspect = None
+        self._phys_accum = 0.0
         self._guest_sim_active = False
         self._guest_sim_shots = -1
         self._guest_settle_targets = {}
@@ -488,6 +492,7 @@ class BilliardsMotion:
         self._ai_aim_start = None
         self.state = 'stroke'
         self.stroke = 0.
+        self._phys_accum = 0.0
         self.power = self._shot_speed(power)
         self.cue_spin_x = sx * (0.35 + 0.65 * power_norm)
         self.cue_spin_y = sy * (0.35 + 0.65 * power_norm)
@@ -538,6 +543,52 @@ class BilliardsMotion:
         """
         if self.state != 'ready':
             return (), ()
+        # On a Guest whose desktop aspect differs from Host, compute aim preview in Host's congruent space
+        # and map points back to Guest's screen so cut-shot guide lines match Host physics 1:1!
+        left, top, _, _ = self.bounds
+        orig_w = float(self.width)
+        h = float(self.height)
+        guest_aspect = orig_w / max(1.0, h)
+        host_aspect = float(self._host_aspect) if (self.lan_role == 'guest' and self._host_aspect) else guest_aspect
+        if abs(host_aspect - guest_aspect) >= 1e-4:
+            host_w = h * host_aspect
+            sx = host_w / max(1.0, orig_w)
+            inv_sx = 1.0 / sx
+            orig_bounds = self.bounds
+            orig_pockets = self.pockets
+            orig_aim = self.aim
+            try:
+                self.bounds = (0.0, 0.0, host_w, h)
+                self.width = host_w
+                self.pockets = [
+                    (0.0, 0.0), (host_w / 2.0, 0.0), (host_w, 0.0),
+                    (0.0, h), (host_w / 2.0, h), (host_w, h),
+                ]
+                self.aim = self.screen_aim_to_host_aim(*orig_aim)
+                for body in self.bodies:
+                    body.x = (body.x - left) * sx
+                    body.y = body.y - top
+                raw_lines, raw_circles = self._aim_preview_raw()
+                lines = tuple(
+                    (role, (left + p0[0] * inv_sx, top + p0[1]), (left + p1[0] * inv_sx, top + p1[1]))
+                    for role, p0, p1 in raw_lines
+                )
+                circles = tuple(
+                    (role, (left + pt[0] * inv_sx, top + pt[1]), rad)
+                    for role, pt, rad in raw_circles
+                )
+                return lines, circles
+            finally:
+                for body in self.bodies:
+                    body.x = left + body.x * inv_sx
+                    body.y = top + body.y
+                self.bounds = orig_bounds
+                self.width = orig_w
+                self.pockets = orig_pockets
+                self.aim = orig_aim
+        return self._aim_preview_raw()
+
+    def _aim_preview_raw(self):
         x, y, radius = self.white.x, self.white.y, self.white.radius
         dx, dy = self.aim
         targets = [body for index, body in enumerate(self.icons, 1) if index not in self.sunk]
@@ -688,58 +739,24 @@ class BilliardsMotion:
             self.white.vx = self.aim[0] * self.power
             self.white.vy = self.aim[1] * self.power
             self.state = 'rolling'
-            dt = self.stroke - .082
-        speed = max((math.hypot(body.vx, body.vy) for body in self.active_bodies()), default=0)
-        steps = max(1, math.ceil(dt * max(180, speed / max(.5, self.white_radius) * 1.7)))
-        h = dt / steps
-        for _ in range(steps):
-            motion = {}
-            for index, body in enumerate(self.bodies):
-                if index in self.sunk:
-                    continue
-                speed = math.hypot(body.vx, body.vy)
-                pocket = self._in_pocket(body)
-                if pocket is None and speed:
-                    distance, kind, contact = self._boundary_event(
-                        (body.x, body.y), (body.vx / speed, body.vy / speed), body.radius)
-                    if kind == 'pocket' and distance <= speed * h:
-                        pocket = contact
-                body.x += body.vx * h
-                body.y += body.vy * h
-                if pocket is not None:
-                    self.sunk.add(index)
-                    if index == 0:
-                        self.white_sunk = True
-                    else:
-                        if self.is_eight_ball:
-                            num = self.ball_numbers[index - 1]
-                            if num:
-                                self.shot_pocketed.append(num)
-                        self._start_exit(index, body, pocket)
-                else:
-                    before_wall = body.x, body.y, body.vx, body.vy
-                    self._walls(body)
-                    if before_wall == (body.x, body.y, body.vx, body.vy):
-                        motion[id(body)] = before_wall
-            active = self.active_bodies()
-            self._collisions(active, h, motion)
-            if self.cue_follow_timer > 0 and 0 not in self.sunk:
-                slice_t = min(h, self.cue_follow_timer)
-                frac = slice_t / FOLLOW_DURATION
-                self.white.vx += self.cue_follow_vx * frac
-                self.white.vy += self.cue_follow_vy * frac
-                self.cue_follow_timer = max(0.0, self.cue_follow_timer - slice_t)
-            self.cue_spin_x *= math.exp(-h * 0.55)
-            self.cue_spin_y *= math.exp(-h * 0.75)
-            for body in active:
-                self._walls(body)
-                speed = math.hypot(body.vx, body.vy)
-                if speed:
-                    drag = max(0, 1 - self.height * ROLLING_DRAG * h / speed)
-                    body.vx *= drag
-                    body.vy *= drag
-                body.impact *= math.exp(-h * 12)
-                body.angle *= math.exp(-h * 4)
+            self._phys_accum = self.stroke - .082
+        else:
+            self._phys_accum += dt
+        fixed_dt = 1.0 / 60.0
+        # Use deterministic 1/60s physics steps in LAN/Online 8-ball so Host & Guest run identical substeps!
+        if self.mode == MODE_8BALL_LAN:
+            ran = False
+            while self._phys_accum >= fixed_dt:
+                self._phys_accum -= fixed_dt
+                self._step_ball_physics(fixed_dt)
+                ran = True
+            if not ran:
+                self.poses = self._poses()
+                return
+        else:
+            step_dt = self._phys_accum
+            self._phys_accum = 0.0
+            self._step_ball_physics(step_dt)
         cleared = (not self.is_eight_ball) and (self.pocketed_icons == self.active_icon_count)
         stopped = (self.cue_follow_timer <= 0
                    and max((math.hypot(body.vx, body.vy) for body in self.active_bodies()), default=0) < self.height * STOP_SPEED)
@@ -1008,11 +1025,45 @@ class BilliardsMotion:
         a.angle -= ny * impact * 95
         b.angle += ny * impact * 95
 
-    def start_guest_shot(self, dx: float, dy: float, power: float, spin=None, *, shots: int | None = None):
-        """Begin a local 60 FPS physics simulation on an Online Guest from a Host ``shot_start`` event."""
-        length = math.hypot(dx, dy)
-        if length > 1e-6:
-            self.aim = (dx / length, dy / length)
+    def screen_aim_to_host_aim(self, dx: float, dy: float) -> tuple[float, float]:
+        """Convert Guest's screen-space aim direction into Host's aspect-ratio space so shots match 1:1."""
+        guest_aspect = float(self.width) / max(1.0, float(self.height))
+        host_aspect = float(self._host_aspect) if self._host_aspect else guest_aspect
+        scale_x = host_aspect / max(0.1, guest_aspect)
+        hx = dx * scale_x
+        hy = dy
+        length = math.hypot(hx, hy)
+        if length <= 1e-9:
+            return (1.0, 0.0)
+        return (hx / length, hy / length)
+
+    def host_aim_to_screen_aim(self, hdx: float, hdy: float) -> tuple[float, float]:
+        """Convert Host's aspect-ratio aim direction into Guest's screen space for accurate visual cue."""
+        guest_aspect = float(self.width) / max(1.0, float(self.height))
+        host_aspect = float(self._host_aspect) if self._host_aspect else guest_aspect
+        scale_x = guest_aspect / max(0.1, host_aspect)
+        sx = hdx * scale_x
+        sy = hdy
+        length = math.hypot(sx, sy)
+        if length <= 1e-9:
+            return (1.0, 0.0)
+        return (sx / length, sy / length)
+
+    def start_guest_shot(self, dx: float, dy: float, power: float, spin=None, *, shots: int | None = None, is_host_space: bool = True):
+        """Begin a local 60 FPS physics simulation on an Online Guest from a Host ``shot_start`` or 0ms prediction."""
+        if is_host_space:
+            hdx, hdy = dx, dy
+            hl = math.hypot(hdx, hdy) or 1.0
+            hdx, hdy = hdx / hl, hdy / hl
+            sdx, sdy = self.host_aim_to_screen_aim(hdx, hdy)
+        else:
+            sdx, sdy = dx, dy
+            sl = math.hypot(sdx, sdy) or 1.0
+            sdx, sdy = sdx / sl, sdy / sl
+            hdx, hdy = self.screen_aim_to_host_aim(sdx, sdy)
+
+        self.aim = (sdx, sdy)
+        self._guest_sim_host_aim = (hdx, hdy)
         power_norm = max(MIN_SHOT_CHARGE, min(1.0, float(power)))
         sx, sy = clamp_spin(spin[0], spin[1]) if (spin is not None and len(spin) == 2) else (0.0, 0.0)
         self.charge = power_norm
@@ -1021,7 +1072,7 @@ class BilliardsMotion:
         self.power = self._shot_speed(power_norm)
         self.cue_spin_x = sx * (0.35 + 0.65 * power_norm)
         self.cue_spin_y = sy * (0.35 + 0.65 * power_norm)
-        self.cue_strike_dir = self.aim
+        self.cue_strike_dir = (hdx, hdy)
         self.cue_follow_vx = 0.0
         self.cue_follow_vy = 0.0
         self.cue_follow_timer = 0.0
@@ -1034,9 +1085,57 @@ class BilliardsMotion:
         self._guest_sim_active = True
         self._guest_sim_shots = int(self.shots)
         self._guest_sim_elapsed = 0.0
+        self._phys_accum = 0.0
         self._guest_settle_targets = {}
         self._remote_aim_target = None
         self._remote_charge_target = None
+
+    def _step_ball_physics_host_congruent(self, dt: float):
+        """Run ``_step_ball_physics`` in Host's exact aspect-ratio space so cross-aspect monitors stay 100% synced."""
+        left, top, right, bottom = self.bounds
+        orig_w = float(self.width)
+        h = float(self.height)
+        guest_aspect = orig_w / max(1.0, h)
+        host_aspect = float(self._host_aspect) if self._host_aspect else guest_aspect
+        if abs(host_aspect - guest_aspect) < 1e-4:
+            self._step_ball_physics(dt)
+            return
+
+        host_w = h * host_aspect
+        scale_x = host_w / max(1.0, orig_w)
+        inv_scale_x = 1.0 / scale_x
+
+        orig_bounds = self.bounds
+        orig_pockets = self.pockets
+        try:
+            self.bounds = (0.0, 0.0, host_w, h)
+            self.width = host_w
+            self.pockets = [
+                (0.0, 0.0), (host_w / 2.0, 0.0), (host_w, 0.0),
+                (0.0, h), (host_w / 2.0, h), (host_w, h),
+            ]
+            for body in self.bodies:
+                body.x = (body.x - left) * scale_x
+                body.y = body.y - top
+                body.vx *= scale_x
+            self.cue_follow_vx *= scale_x
+
+            # Map newly created pocket exits back to Guest screen space after physics
+            prev_exit_keys = set(self.exits.keys())
+            self._step_ball_physics(dt)
+
+            for idx in set(self.exits.keys()) - prev_exit_keys:
+                ex, ey, etx, ety, age = self.exits[idx]
+                self.exits[idx] = (left + ex * inv_scale_x, top + ey, left + etx * inv_scale_x, top + ety, age)
+            for body in self.bodies:
+                body.x = left + body.x * inv_scale_x
+                body.y = top + body.y
+                body.vx *= inv_scale_x
+            self.cue_follow_vx *= inv_scale_x
+        finally:
+            self.bounds = orig_bounds
+            self.width = orig_w
+            self.pockets = orig_pockets
 
     def _step_ball_physics(self, dt: float):
         """Advance rolling balls, walls, collisions, spin, and pockets without rule settlement."""
@@ -1136,17 +1235,25 @@ class BilliardsMotion:
 
         if online_sim and self._guest_sim_active:
             self._guest_sim_elapsed = getattr(self, '_guest_sim_elapsed', 0.0) + dt
+            fixed_dt = 1.0 / 60.0
             if self.state == 'stroke':
                 self.stroke += dt
                 if self.stroke >= .082:
-                    self.white.vx = self.aim[0] * self.power
-                    self.white.vy = self.aim[1] * self.power
+                    hdx, hdy = getattr(self, '_guest_sim_host_aim', self.aim)
+                    guest_aspect = float(self.width) / max(1.0, float(self.height))
+                    host_aspect = float(self._host_aspect) if self._host_aspect else guest_aspect
+                    # Convert Host-space velocity into Guest's screen-space vx so _step_ball_physics_host_congruent restores exact hdx*power
+                    inv_sx = guest_aspect / max(0.1, host_aspect)
+                    self.white.vx = (hdx * self.power) * inv_sx
+                    self.white.vy = hdy * self.power
                     self.state = 'rolling'
-                    rem = self.stroke - .082
-                    if rem > 0:
-                        self._step_ball_physics(rem)
+                    self._phys_accum = self.stroke - .082
             elif self.state == 'rolling':
-                self._step_ball_physics(dt)
+                self._phys_accum += dt
+            if self.state == 'rolling':
+                while self._phys_accum >= fixed_dt:
+                    self._phys_accum -= fixed_dt
+                    self._step_ball_physics_host_congruent(fixed_dt)
                 stopped = (
                     self.cue_follow_timer <= 0
                     and max((math.hypot(body.vx, body.vy) for body in self.active_bodies()), default=0)
@@ -1210,6 +1317,7 @@ class BilliardsMotion:
                 'r': round(self.radius / h, 6),
                 'wr': round(self.white_radius / h, 6),
                 'pr': round(self.pocket_radius / h, 6),
+                'aspect': round(w / h, 6),
             },
             'white': {
                 'x': round((self.white.x - left) / w, 5),
@@ -1259,6 +1367,13 @@ class BilliardsMotion:
         rack_changed = False
         geom = msg.get('geom')
         if isinstance(geom, dict):
+            if 'aspect' in geom:
+                try:
+                    asp = float(geom['aspect'])
+                    if 0.5 <= asp <= 5.0:
+                        self._host_aspect = asp
+                except (TypeError, ValueError):
+                    pass
             # Mirror Host's exact normalized radii so Guest's aim guide matches Host's physics 1:1!
             new_r = float(geom.get('r', self.radius / h)) * h
             new_wr = float(geom.get('wr', self.white_radius / h)) * h
@@ -1392,7 +1507,7 @@ class BilliardsMotion:
             if isinstance(aim, list) and len(aim) == 2:
                 length = math.hypot(float(aim[0]), float(aim[1]))
                 if length > 1e-6:
-                    target_aim = (float(aim[0]) / length, float(aim[1]) / length)
+                    target_aim = self.host_aim_to_screen_aim(float(aim[0]) / length, float(aim[1]) / length)
                     if online_sim and not force and self.state == 'ready' and prev_state == 'ready' and not rack_changed:
                         self._remote_aim_target = target_aim
                     else:
@@ -1456,7 +1571,16 @@ class BilliardsMotion:
         r = self.white.radius
         x = max(left + r, min(right - r, left + float(nx) * self.width))
         y = max(top + r, min(bottom - r, top + float(ny) * self.height))
-        return self.place_white(x, y)
+        if self.place_white(x, y):
+            return True
+        # Minor float/aspect rounding near a ball or pocket edge: nudge up to 16px to honor Guest's valid click
+        for rad in (3.0, 6.0, 10.0, 16.0):
+            for ang in range(0, 360, 30):
+                tx = max(left + r, min(right - r, x + math.cos(math.radians(ang)) * rad))
+                ty = max(top + r, min(bottom - r, y + math.sin(math.radians(ang)) * rad))
+                if self.place_white(tx, ty):
+                    return True
+        return False
 
     def _poses(self):
         result = []
