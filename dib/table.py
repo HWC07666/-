@@ -162,6 +162,7 @@ class BilliardsMotion:
         self.last_shot_info = None
         self._guest_sim_active = False
         self._guest_sim_shots = -1
+        self._guest_settle_targets = {}
         self._remote_aim_target = None
         self._remote_charge_target = None
         self.reset()
@@ -238,6 +239,7 @@ class BilliardsMotion:
         self.last_shot_info = None
         self._guest_sim_active = False
         self._guest_sim_shots = -1
+        self._guest_settle_targets = {}
         self._remote_aim_target = None
         self._remote_charge_target = None
         self.reset()
@@ -1032,6 +1034,7 @@ class BilliardsMotion:
         self._guest_sim_active = True
         self._guest_sim_shots = int(self.shots)
         self._guest_sim_elapsed = 0.0
+        self._guest_settle_targets = {}
         self._remote_aim_target = None
         self._remote_charge_target = None
 
@@ -1111,6 +1114,25 @@ class BilliardsMotion:
             if self._remote_charge_target is not None:
                 diff = self._remote_charge_target - self.charge
                 self.charge = self._remote_charge_target if abs(diff) < 1e-3 else (self.charge + diff * blend)
+
+        # Smoothly glide any tiny post-shot settlement offset into Host's exact resting positions (zero flash/teleport!)
+        if self._guest_settle_targets and self.state not in ('stroke', 'rolling'):
+            glide = 1.0 - math.exp(-dt * 20.0)
+            remaining_targets = {}
+            for body_idx, (tx, ty) in self._guest_settle_targets.items():
+                body = self.white if body_idx == 0 else (self.icons[body_idx - 1] if 1 <= body_idx <= self.active_icon_count else None)
+                if body is None or body_idx in self.sunk:
+                    continue
+                dx = tx - body.x
+                dy = ty - body.y
+                if dx * dx + dy * dy <= 0.25:
+                    body.x = tx
+                    body.y = ty
+                else:
+                    body.x += dx * glide
+                    body.y += dy * glide
+                    remaining_targets[body_idx] = (tx, ty)
+            self._guest_settle_targets = remaining_targets
 
         if online_sim and self._guest_sim_active:
             self._guest_sim_elapsed = getattr(self, '_guest_sim_elapsed', 0.0) + dt
@@ -1230,6 +1252,7 @@ class BilliardsMotion:
             if incoming_shots == self._guest_sim_shots and incoming_state in ('stroke', 'rolling'):
                 return False
 
+        was_simulating = bool(self._guest_sim_active)
         if force or incoming_state not in ('stroke', 'rolling') or incoming_serial != self.round_serial:
             self._guest_sim_active = False
 
@@ -1257,6 +1280,18 @@ class BilliardsMotion:
             self.exits.clear()
             rack_changed = True
 
+        smooth_settle = (
+            online_sim
+            and not force
+            and not rack_changed
+            and was_simulating
+            and incoming_state in ('ready', 'ball_in_hand', 'return_white', 'finished')
+        )
+        if not smooth_settle:
+            self._guest_settle_targets = {}
+        else:
+            new_settle = {}
+
         for idx, entry in enumerate(balls):
             if idx >= self.active_icon_count or len(entry) < 6:
                 continue
@@ -1268,8 +1303,18 @@ class BilliardsMotion:
                 rack_changed = True
             body = self.icons[idx]
             was_sunk = (idx + 1) in self.sunk
-            body.x = left + float(nx) * w
-            body.y = top + float(ny) * h
+            tx = left + float(nx) * w
+            ty = top + float(ny) * h
+            if smooth_settle and not is_sunk and not was_sunk:
+                dist = math.hypot(tx - body.x, ty - body.y)
+                if 0.5 < dist <= 140.0:
+                    new_settle[idx + 1] = (tx, ty)
+                else:
+                    body.x = tx
+                    body.y = ty
+            else:
+                body.x = tx
+                body.y = ty
             body.angle = float(angle)
             body.impact = float(impact)
             if len(entry) >= 8:
@@ -1308,11 +1353,24 @@ class BilliardsMotion:
             self.custom_player_names = list(self.rules.player_names)
 
         white_info = msg.get('white') or {}
-        self.white.x = left + float(white_info.get('x', 0.2)) * w
-        self.white.y = top + float(white_info.get('y', 0.5)) * h
+        wtx = left + float(white_info.get('x', 0.2)) * w
+        wty = top + float(white_info.get('y', 0.5)) * h
+        was_white_sunk = self.white_sunk
+        self.white_sunk = bool(white_info.get('sunk', False))
+        if smooth_settle and not self.white_sunk and not was_white_sunk:
+            wdist = math.hypot(wtx - self.white.x, wty - self.white.y)
+            if 0.5 < wdist <= 140.0:
+                new_settle[0] = (wtx, wty)
+            else:
+                self.white.x = wtx
+                self.white.y = wty
+        else:
+            self.white.x = wtx
+            self.white.y = wty
+        if smooth_settle:
+            self._guest_settle_targets = new_settle
         self.white.vx = float(white_info.get('vx', 0.0)) * w
         self.white.vy = float(white_info.get('vy', 0.0)) * h
-        self.white_sunk = bool(white_info.get('sunk', False))
         if self.white_sunk:
             self.sunk.add(0)
         else:

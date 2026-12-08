@@ -360,7 +360,9 @@ class Black8GameHud:
         lw, lh = self.left_win.winfo_reqwidth(), self.left_win.winfo_reqheight()
         lx = left + 8
         ly = top + max(90, (work_h - lh) // 2)
-        self.left_win.geometry(f'+{lx}+{ly}')
+        if getattr(self, '_last_left_pos', None) != (lx, ly):
+            self.left_win.geometry(f'+{lx}+{ly}')
+            self._last_left_pos = (lx, ly)
 
         # Bottom Self + Chat Bar: tucked cleanly in the bottom-left span (between bottom-left & bottom-middle pockets).
         bw, bh = self.bottom_win.winfo_reqwidth(), self.bottom_win.winfo_reqheight()
@@ -369,13 +371,17 @@ class Black8GameHud:
         if bx < left + 12:
             bx = left + max(12, (work_w - bw) // 2)
         by = bottom - bh - 4
-        self.bottom_win.geometry(f'+{bx}+{by}')
+        if getattr(self, '_last_bottom_pos', None) != (bx, by):
+            self.bottom_win.geometry(f'+{bx}+{by}')
+            self._last_bottom_pos = (bx, by)
 
         # Right Spectator Badge: vertically centered on right edge, clear of corner pockets.
         sw, sh = self.spec_win.winfo_reqwidth(), self.spec_win.winfo_reqheight()
         sx = right - sw - 8
         sy = top + max(90, (work_h - sh) // 2)
-        self.spec_win.geometry(f'+{sx}+{sy}')
+        if getattr(self, '_last_spec_pos', None) != (sx, sy):
+            self.spec_win.geometry(f'+{sx}+{sy}')
+            self._last_spec_pos = (sx, sy)
 
         # Record exact bubble anchors in screen coords:
         # 'left' bubble expands rightward from right edge of left opponent card;
@@ -507,24 +513,26 @@ class Black8GameHud:
         self.self_tag_var.set(self_tag or '点此改头像/昵称')
         self.bottom_card.configure(highlightbackground=SELF_COLOR if self_active else '#263d36')
 
-        # --- Right Spectator Badge ---
-        self.spec_count_var.set(f'{len(spectators)} 人')
-        for child in self.spec_preview_row.winfo_children():
-            child.destroy()
-        self._badge_photos = []
-        if spectators:
-            for m in spectators[:3]:
-                is_me = bool(my_id and m.get('id') == my_id)
-                ph = avatar_photo(sanitize_avatar(m.get('avatar')), 22, self.spec_win,
-                                  border_color=SELF_COLOR if is_me else ACCENT, border_width=1, bg_hex=BG)
-                self._badge_photos.append(ph)
-                lbl = tk.Label(self.spec_preview_row, image=ph, bg=BG, bd=0, cursor='hand2')
-                lbl.pack(side='left', padx=1)
-                lbl.bind('<Enter>', self._on_spec_enter)
-                lbl.bind('<Leave>', self._on_spec_leave)
-            self.spec_preview_row.pack(pady=(4, 0))
-        else:
-            self.spec_preview_row.pack_forget()
+        # --- Right Spectator Badge (only rebuild when spectator list actually changes!) ---
+        if getattr(self, '_last_spec_badge_sig', None) != (spec_sig, my_id):
+            self._last_spec_badge_sig = (spec_sig, my_id)
+            self.spec_count_var.set(f'{len(spectators)} 人')
+            for child in self.spec_preview_row.winfo_children():
+                child.destroy()
+            self._badge_photos = []
+            if spectators:
+                for m in spectators[:3]:
+                    is_me = bool(my_id and m.get('id') == my_id)
+                    ph = avatar_photo(sanitize_avatar(m.get('avatar')), 22, self.spec_win,
+                                      border_color=SELF_COLOR if is_me else ACCENT, border_width=1, bg_hex=BG)
+                    self._badge_photos.append(ph)
+                    lbl = tk.Label(self.spec_preview_row, image=ph, bg=BG, bd=0, cursor='hand2')
+                    lbl.pack(side='left', padx=1)
+                    lbl.bind('<Enter>', self._on_spec_enter)
+                    lbl.bind('<Leave>', self._on_spec_leave)
+                self.spec_preview_row.pack(pady=(4, 0))
+            else:
+                self.spec_preview_row.pack_forget()
 
         if self.visible:
             self._place_windows()

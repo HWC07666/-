@@ -1,8 +1,8 @@
 {
-    "version":  "0.9.5",
-    "download_url":  "https://github.com/HWC07666/-/releases/download/v0.9.5/MoyuBilliards.exe",
-    "sha256":  "493230B529529E8F1CAC2F21680F9C4EB03BCF14B6522A0EC2F01A91048AA4B5",
-    "size":  22473395,
+    "version":  "0.9.6",
+    "download_url":  "https://github.com/HWC07666/-/releases/download/v0.9.6/MoyuBilliards.exe",
+    "sha256":  "6D8B01019FC8DEDFD1AAF1406FFB3B2B8F06542F49EC8E342A4C31A891719ABD",
+    "size":  22474253,
     "date":  "2026-12-08",
-    "notes":  "- 在线联机新增「0ms 客队即时出杆与摆球预测」：朋友松开鼠标击球或放置自由球瞬间立刻响应、零等待直接 60 FPS 出杆滚球，彻底消除击球瞬间的卡顿停顿 - 自动去重房主回传的同杆 shot_start 回声，防止画面回弹，停球后无缝完成权威对齐结算"
+    "notes":  "- 消除在线对战「打完球后突然掉帧 / 刷新一下」的闪跳感：停球权威校准升级为 60 FPS 平滑滑行归位，不再瞬间硬跳所有球 - 优化回合切换时的 HUD 悬浮窗更新：仅在观战席变化时重绘头像、坐标未变时不重复移动窗口，彻底消除换回合瞬间的掉帧抖动"
 }
