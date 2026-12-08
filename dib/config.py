@@ -13,26 +13,28 @@ VERSION_PARTS = tuple(int(part) for part in VERSION.split('.'))
 if len(VERSION_PARTS) != 3 or any(part < 0 for part in VERSION_PARTS):
     raise RuntimeError(f'Invalid version: {VERSION!r}')
 
-PRODUCT_NAME = '桌面图标台球'
-PRODUCT_NAME_EN = 'Desktop Icon Billiards'
+PRODUCT_NAME = '摸鱼台球'
+PRODUCT_NAME_EN = 'MoyuBilliards'
 INTERNAL_NAME = 'DesktopIconBilliards'
-AUTHOR = 'LXG'
+AUTHOR = '摸鱼大王'
 # Shown next to the version, in the compact layouts, on the result window and faintly on the
 # table, so screenshots and recordings of the game keep their source.
-CREDIT = 'GitHub@liuxiaogang-com'
-CREDIT_URL = 'https://github.com/liuxiaogang-com'
-REPOSITORY_URL = 'https://github.com/liuxiaogang-com/desktop-icon-billiards'
-DOUYIN_CREDIT = '作者抖音 @LLLLLLLLLL'
-DOUYIN_URL = 'https://go.liuxiaogang.com/douyin?' + urlencode({'app': INTERNAL_NAME, 'version': VERSION})
+CREDIT = '作者: 摸鱼大王'
+CREDIT_URL = ''
+GITHUB_OWNER = 'HWC07666'
+GITHUB_REPO = '-'
+REPOSITORY_URL = f'https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}'
+DOUYIN_CREDIT = '作者: 摸鱼大王'
+DOUYIN_URL = ''
 # Author credit printed on the shareable result card.
-SITE_TEXT = DOUYIN_CREDIT
+SITE_TEXT = '作者: 摸鱼大王'
 WINDOW_TITLE = f'{PRODUCT_NAME} {VERSION}'
 
 BASE = Path(__file__).resolve().parent.parent
 ASSETS = BASE / 'assets'
 ICON_PATH = ASSETS / 'desktop-icon-billiards.ico'
 
-DEFAULT_UPDATE_URL = 'https://go.liuxiaogang.com/desktop-icon-billiards-update'
+DEFAULT_UPDATE_URL = f'https://cdn.jsdelivr.net/gh/{GITHUB_OWNER}/{GITHUB_REPO}@main/update.json'
 UPDATE_URL = os.environ.get('DIB_UPDATE_URL', DEFAULT_UPDATE_URL).strip()
 
 # Origin of the ranking server (https, no path). Empty disables the ranking feature.
@@ -50,6 +52,8 @@ HOTKEY_ID = 0x5A32
 HOTKEY_MODIFIERS = 0x4000 | 0x2 | 0x1  # MOD_NOREPEAT | MOD_CONTROL | MOD_ALT
 HOTKEY_VK = 0x58  # X
 
-# Ctrl+Alt+H hides the game and shows the real desktop (boss key); press it again to continue.
+# Default boss-hide hotkey: F12 hides the entire game and shows the real desktop; press again to restore.
 HIDE_HOTKEY_ID = 0x5A33
-HIDE_HOTKEY_VK = 0x48  # H
+HIDE_HOTKEY_MODIFIERS = 0
+HIDE_HOTKEY_VK = 0x7B  # VK_F12
+HIDE_HOTKEY_LABEL = 'F12'

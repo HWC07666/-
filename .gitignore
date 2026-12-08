@@ -13,6 +13,7 @@ dist/
 
 # Local release / debugging artifacts
 *.log
+*.exe
 update.local.json
 
 # Website is deployed separately.

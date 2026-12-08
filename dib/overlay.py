@@ -26,15 +26,38 @@ from PIL import Image, ImageDraw, ImageFont
 
 from . import diag
 from .config import CREDIT, REPOSITORY_URL
-from .art import credit_layout, charge_art, cue_art, guide_art, pocket_art, pocket_particles, table_art, white_art
-from .art import round_actions_art, round_actions_layout
+from .art import (
+    DANMAKU_PALETTE,
+    OPPONENT_YELLOW,
+    SELF_GREEN,
+    ball_in_hand_art,
+    charge_art,
+    credit_layout,
+    cue_art,
+    danmaku_sprite,
+    danmaku_strip_art,
+    eight_ball_art,
+    guide_art,
+    pocket_art,
+    pocket_particles,
+    round_actions_art,
+    round_actions_layout,
+    speech_bubble_art,
+    sticker_bubble_art,
+    sticker_danmaku_sprite,
+    table_art,
+    turn_banner_art,
+    white_art,
+)
 from .balls import MAX_BALLS, ball_summary, fill_sources, priority_order
 from .display import dpi_context, monitors, window_dpi
+from .eight_ball import MODE_8BALL_AI, MODE_8BALL_LAN, MODE_8BALL_PVP, MODE_CLASSIC, group_label
 from .shell import ShellDesktop
+from .stickers import decode_sticker_frames
 from .table import MIN_SHOT_CHARGE, BilliardsMotion
 from .wallpaper import primary_wallpaper
 
-BALL_CANVAS = 128
+BALL_CANVAS = 148
 INTRO_DURATION = 1.25
 INTRO_STAGGER = 0.025
 RING_LEVELS = 6
@@ -295,13 +318,31 @@ class TablePointer:
         self.held_since = None
         self.charge_origin = None
         self.charge_falling = False
+        self.cursor = None
+        self.over_table = False
 
-    def update(self, game, now, x, y, down, over_table):
+    def update(self, game, now, x, y, down, over_table, lan_sender=None):
+        self.cursor = (x, y)
+        self.over_table = over_table
+        if not game.is_local_turn():
+            self.held_since = None
+            self.charge_origin = None
+            self.was_down = down
+            return
         if over_table:
             game.aim_at(x, y)
         if down and not self.was_down and over_table:
             if game.state == 'ball_in_hand':
-                game.place_white(x, y)
+                if game.lan_role == 'guest' and lan_sender is not None:
+                    if game.can_place_white(x, y):
+                        left, top, _, _ = game.bounds
+                        lan_sender({
+                            'type': 'place_white',
+                            'nx': (x - left) / max(1.0, float(game.width)),
+                            'ny': (y - top) / max(1.0, float(game.height)),
+                        })
+                else:
+                    game.place_white(x, y)
             elif game.state == 'ready':
                 self.held_since = now
                 self.charge_origin = (x, y)
@@ -314,7 +355,20 @@ class TablePointer:
                 self.held_since = None
                 self.charge_origin = None
                 if over_table:
-                    game.shoot(max(MIN_SHOT_CHARGE, power), now)
+                    shot_power = max(MIN_SHOT_CHARGE, power)
+                    if game.lan_role == 'guest' and lan_sender is not None:
+                        lan_sender({
+                            'type': 'shoot',
+                            'dx': game.aim[0],
+                            'dy': game.aim[1],
+                            'power': shot_power,
+                            'spin': [game.spin[0], game.spin[1]],
+                        })
+                        game.state = 'stroke'
+                        game.charge = 0.0
+                        game.spin = (0.0, 0.0)
+                    else:
+                        game.shoot(shot_power, now)
                 else:
                     game.charge = 0.0
         self.was_down = down
@@ -323,8 +377,10 @@ class TablePointer:
 class BilliardsOverlay:
     """Own the layered windows and the printable-level state of the table."""
 
-    def __init__(self, desktop, items):
+    def __init__(self, desktop, items, mode=MODE_CLASSIC, nickname=''):
         self.desktop = desktop
+        self.mode = mode
+        self.nickname = (nickname or '').strip()[:16] or '玩家1'
         # Own list: the chosen icons and the padding clones are collected here and must never
         # reach the layout snapshot that the desktop restore reads (``items`` is that list).
         self.items = []
@@ -361,6 +417,20 @@ class BilliardsOverlay:
         self.poses = []
         self.transition = None
         self.restart_requested = threading.Event()
+        self.mode_requests = queue.SimpleQueue()
+        self.spin_requests = queue.SimpleQueue()
+        self.nickname_requests = queue.SimpleQueue()
+        self.profile_requests = queue.SimpleQueue()
+        self.bubble_requests = queue.SimpleQueue()
+        self.sticker_bubble_requests = queue.SimpleQueue()
+        self.lan_requests = queue.SimpleQueue()
+        self.lan_events = queue.SimpleQueue()
+        self.chat_events = queue.SimpleQueue()
+        self.lan_session = None
+        self.last_lan_sync = 0.0
+        self.last_lan_state_sig = None
+        self.last_guest_aim_sync = 0.0
+        self.last_guest_aim_key = None
         self.pointer = TablePointer()
         self.input_suspended = False
         self.input_pause_owned = False
@@ -370,6 +440,17 @@ class BilliardsOverlay:
         self.guide_drawn = 0.0
         self.cue_key = None
         self.charge_key = None
+        self.placement_key = None
+        self.turn_banner_key = None
+        self.use_external_hud = True
+        self.danmaku_items = []
+        self.danmaku_visible = False
+        self.danmaku_drawn = 0.0
+        self.bubbles = {'left': None, 'bottom': None}
+        self.bubble_visible = {'left': False, 'bottom': False}
+        self.bubble_drawn = {'left': 0.0, 'bottom': 0.0}
+        self.bubble_anchors_screen = {}
+        self.placement_frames = {}
         self.white_frame = None
         self.white_texture = None
         self.white_requests = queue.SimpleQueue()
@@ -486,8 +567,7 @@ class BilliardsOverlay:
                     Image.Resampling.BOX)
             credit = CREDIT
             self.rail_frame = table_art(self.table, wallpaper, credit)
-            _, rows = credit_layout(self.table, credit)
-            self.credit_links = [(row[3], REPOSITORY_URL) for row in rows]
+            self.credit_links = []
             icon_sizes = sorted(min(icon[2] - icon[0], icon[3] - icon[1]) for icon, _ in self.rects)
             icon_size = icon_sizes[len(icon_sizes) // 2]
             recycle_bin = artwork('::{645FF040-5081-101B-9F08-00AA002F954E}', icon_size)
@@ -595,16 +675,54 @@ class BilliardsOverlay:
             # Resting pose at the real desktop position, before the rack is built.
             self.poses.append((left + center, top + bottom - height / 2,
                                width, height, 0, 0, 1.0))
-        self.table = BilliardsMotion(self.primary_bounds, [source.size for source in self.sources])
+        self.table = BilliardsMotion(
+            self.primary_bounds,
+            [source.size for source in self.sources],
+            mode=self.mode,
+            player_names=self._default_names_for_mode(self.mode),
+        )
         self.intro_sources = self.sources
+        self.rebuild_ball_sprites()
+
+    def _default_names_for_mode(self, mode):
+        if mode == MODE_8BALL_AI:
+            return [self.nickname, '电脑']
+        if mode == MODE_8BALL_PVP:
+            return [self.nickname, '玩家2']
+        if mode == MODE_8BALL_LAN:
+            return [self.nickname, '对手']
+        return [self.nickname, '对手']
+
+    def rebuild_ball_sprites(self):
+        """Build per-ball sprites (classic icons or numbered solid/stripe/8-ball spheres)."""
+        self.frame_cache.clear()
+        self.frame_cache_bytes = 0
         self.sources = []
-        for source in self.intro_sources:
-            ratio = self.table.tile / max(source.size)
-            size = (max(1, round(source.width * ratio)), max(1, round(source.height * ratio)))
-            self.sources.append(source.resize(size, Image.Resampling.LANCZOS))
+        if self.table.is_eight_ball:
+            for index, source in enumerate(self.intro_sources):
+                num = self.table.ball_numbers[index]
+                if num:
+                    self.sources.append(eight_ball_art(source, num, self.table.radius))
+                else:
+                    self.sources.append(self.empty_frame)
+        else:
+            for source in self.intro_sources:
+                ratio = self.table.tile / max(source.size)
+                size = (max(1, round(source.width * ratio)), max(1, round(source.height * ratio)))
+                self.sources.append(source.resize(size, Image.Resampling.LANCZOS))
         # All icons share the collision radius. Prepare the six immutable layers
         # once so simultaneous impacts never resize the same artwork per ball.
         self.ring_frames = {level: self.ring_layer(level) for level in range(1, RING_LEVELS + 1)}
+        self.placement_frames = {
+            True: ball_in_hand_art(self.table.white_radius, valid=True),
+            False: ball_in_hand_art(self.table.white_radius, valid=False),
+        }
+        self.white_frame = None
+        self.white_position = None
+        if 'placement' in self.table_windows:
+            win32gui.ShowWindow(self.table_windows['placement'], win32con.SW_HIDE)
+        self.placement_key = None
+        self.drawn = [None] * len(self.items)
 
     # -- lifecycle ---------------------------------------------------------
     def show(self, snapshot, journal):
@@ -634,6 +752,33 @@ class BilliardsOverlay:
 
     def request_restart(self):
         self.restart_requested.set()
+
+    def request_mode(self, mode):
+        self.mode_requests.put(mode)
+
+    def request_spin(self, sx, sy):
+        self.spin_requests.put((float(sx), float(sy)))
+
+    def request_nickname(self, name):
+        self.nickname_requests.put(str(name).strip()[:16])
+
+    def request_profile(self, name, avatar):
+        self.profile_requests.put((str(name).strip()[:16], str(avatar or '')))
+
+    def request_speech_bubble(self, slot: str, sender: str, text: str, *, is_self: bool = True):
+        if slot in ('left', 'bottom'):
+            self.bubble_requests.put((slot, str(sender), str(text), bool(is_self)))
+
+    def request_sticker_bubble(self, slot: str, sender: str, b64: str, *, is_self: bool = True):
+        if slot in ('left', 'bottom') and b64:
+            self.sticker_bubble_requests.put((slot, str(sender), str(b64), bool(is_self)))
+
+    def set_bubble_anchors(self, anchors: dict):
+        if isinstance(anchors, dict):
+            self.bubble_anchors_screen = dict(anchors)
+
+    def request_lan_session(self, session):
+        self.lan_requests.put(session)
 
     def request_white_texture(self, texture):
         self.white_requests.put(texture.copy() if texture is not None else None)
@@ -685,6 +830,23 @@ class BilliardsOverlay:
             if part in self.table_windows:
                 win32gui.ShowWindow(self.table_windows[part], win32con.SW_HIDE)
 
+    def hide_transient_layers(self):
+        """Explicitly hide transient Win32 overlay layers before resetting their cache keys."""
+        for part in ('round_actions', 'placement', 'cue', 'guide', 'charge', 'turn_banner',
+                     'bubble_left', 'bubble_bottom'):
+            hwnd = self.table_windows.get(part)
+            if hwnd:
+                win32gui.ShowWindow(hwnd, win32con.SW_HIDE)
+        self.round_actions_key = None
+        self.placement_key = None
+        self.cue_key = None
+        self.guide_key = None
+        self.charge_key = None
+        self.turn_banner_key = None
+        self.bubble_visible = {'left': False, 'bottom': False}
+        self.round_action_hover = None
+        self.round_action_pressed = None
+
     def draw(self, now, dt, screen=None):
         # A lock/UAC/session transition can temporarily deny input-desktop access.
         # Do not query the changing display or advance physics until it returns.
@@ -707,19 +869,497 @@ class BilliardsOverlay:
         if self.transition is not None:
             self.draw_intro(now, dt)
         else:
-            if self.restart_requested.is_set():
-                self.restart_requested.clear()
-                self.table.reset()
-                self.pointer = TablePointer()
-                self.drawn = [None] * len(self.items)
+            self._apply_pending_requests(now)
+            self._pump_lan(now)
             self.update_pointer(now, screen)
-            self.table.step(dt, now)
+            if self.table.mode == MODE_8BALL_LAN and self.table.lan_role == 'guest':
+                self.table.step_guest_effects(dt)
+                self._send_guest_aim(now)
+            else:
+                prev_turn = self.table.rules.current_player if self.table.rules is not None else None
+                self.table.step(dt, now)
+                new_turn = self.table.rules.current_player if self.table.rules is not None else None
+                if prev_turn is not None and new_turn != prev_turn:
+                    self.pointer = TablePointer()
+                self._broadcast_host_state(now)
             self.draw_balls()
         self.aim_visible = self.felt_visible or bool(win32api.GetAsyncKeyState(win32con.VK_SHIFT) & 0x8000)
         self.draw_table()
+        self.draw_turn_banner()
+        self.draw_danmaku(dt)
+        self.draw_bubbles(now)
+        self.draw_ball_in_hand()
         self.draw_guide()
         self.draw_charge()
         self.draw_round_actions()
+
+    def _sync_room_roster(self, session):
+        """Reflect room seats, member names, spectator counts, and local seat onto ``self.table``."""
+        snap = session.room_snapshot()
+        members_map = {m['id']: m['name'] for m in snap['members']}
+        seats = snap['seats']
+        my_id = snap['my_id']
+        p0_name = members_map.get(seats[0], '空位') if seats[0] else '空位'
+        p1_name = members_map.get(seats[1], '空位') if seats[1] else '空位'
+        if my_id and my_id == seats[0]:
+            local_seat = 0
+        elif my_id and my_id == seats[1]:
+            local_seat = 1
+        else:
+            local_seat = None
+        seated_ids = {cid for cid in seats if cid}
+        spectator_count = sum(1 for cid in members_map if cid not in seated_ids)
+        self.table.lan_local_player = local_seat
+        self.table.lan_match_started = bool(snap['match_started'])
+        self.table.lan_member_count = max(1, len(members_map))
+        self.table.lan_spectator_count = spectator_count
+        self.table.guide_allowed = bool(snap['guide_allowed'])
+        self.table.set_player_names(p0=p0_name, p1=p1_name)
+        if not snap['match_started'] and self.table.rules is not None:
+            role_desc = f'你是 {local_seat + 1} 号位' if local_seat is not None else '你正在观战席'
+            if seats[0] and seats[1]:
+                hint = '双方已就座，房主点「开始对局」即可开打！' if session.role == 'host' else '双方已就座，等待房主开始对局…'
+            else:
+                hint = '点顶部房间按钮打开选座大厅（空位可坐下参赛，其余人观战发弹幕）'
+            self.table.rules.notice = f'{role_desc} · {hint}'
+        if self.table.snapshot_sink is not None:
+            self.table.snapshot_sink(self.table.snapshot())
+
+    def show_speech_bubble(self, slot: str, sender: str, text: str, *, is_self: bool = True):
+        if slot not in ('left', 'bottom'):
+            return
+        cleaned = ' '.join((text or '').splitlines()).strip()[:60]
+        if not cleaned:
+            return
+        self.bubbles[slot] = {
+            'kind': 'text',
+            'sender': (sender or '').strip()[:16],
+            'text': cleaned,
+            'color': SELF_GREEN if is_self else OPPONENT_YELLOW,
+            'started': time.perf_counter(),
+        }
+        self.bubble_drawn[slot] = 0.0
+
+    def show_sticker_bubble(self, slot: str, sender: str, b64: str, *, is_self: bool = True):
+        if slot not in ('left', 'bottom') or not b64:
+            return
+        try:
+            frames, durations = decode_sticker_frames(b64, max_size=110)
+        except Exception:
+            return
+        if not frames:
+            return
+        self.bubbles[slot] = {
+            'kind': 'sticker',
+            'sender': (sender or '').strip()[:16],
+            'frames': frames,
+            'durations': durations,
+            'total_ms': max(1, sum(durations)),
+            'last_frame_idx': -1,
+            'color': SELF_GREEN if is_self else OPPONENT_YELLOW,
+            'started': time.perf_counter(),
+        }
+        self.bubble_drawn[slot] = 0.0
+
+    def add_sticker_danmaku(self, sender: str, b64: str, *, is_self: bool = False):
+        if self.table is None or not b64:
+            return
+        try:
+            frames, _ = decode_sticker_frames(b64, max_size=48)
+        except Exception:
+            return
+        if not frames:
+            return
+        font_size = max(15, min(24, round(self.table.height / 36)))
+        color = SELF_GREEN if is_self else DANMAKU_PALETTE[sum(ord(ch) for ch in sender) % len(DANMAKU_PALETTE)]
+        sprite = sticker_danmaku_sprite(sender, frames[0], color, font_size)
+        lanes = 3
+        best_lane = 0
+        best_right = float('inf')
+        for lane in range(lanes):
+            rightmost = max((it['x'] + it['sprite'].width for it in self.danmaku_items if it['lane'] == lane),
+                            default=-1e9)
+            if rightmost < best_right:
+                best_right = rightmost
+                best_lane = lane
+        start_x = max(float(self.table.width + 16), best_right + 28.0)
+        speed = max(125.0, self.table.width * 0.145)
+        self.danmaku_items.append({
+            'sprite': sprite,
+            'lane': best_lane,
+            'x': start_x,
+            'speed': speed,
+        })
+        if len(self.danmaku_items) > 36:
+            self.danmaku_items = self.danmaku_items[-36:]
+
+    def add_danmaku(self, sender, text, *, is_self=False, is_spectator=True):
+        if self.table is None:
+            return
+        font_size = max(15, min(24, round(self.table.height / 36)))
+        if is_self:
+            color = SELF_GREEN
+        elif not is_spectator:
+            color = OPPONENT_YELLOW
+        else:
+            color = DANMAKU_PALETTE[sum(ord(ch) for ch in sender) % len(DANMAKU_PALETTE)]
+        sprite = danmaku_sprite(sender, text, color, font_size, is_spectator=is_spectator)
+        lanes = 3
+        best_lane = 0
+        best_right = float('inf')
+        for lane in range(lanes):
+            rightmost = max((it['x'] + it['sprite'].width for it in self.danmaku_items if it['lane'] == lane),
+                            default=-1e9)
+            if rightmost < best_right:
+                best_right = rightmost
+                best_lane = lane
+        start_x = max(float(self.table.width + 16), best_right + 28.0)
+        speed = max(125.0, self.table.width * 0.145)
+        self.danmaku_items.append({
+            'sprite': sprite,
+            'lane': best_lane,
+            'x': start_x,
+            'speed': speed,
+        })
+        if len(self.danmaku_items) > 36:
+            self.danmaku_items = self.danmaku_items[-36:]
+
+    def _apply_pending_requests(self, now):
+        while not self.nickname_requests.empty():
+            new_name = self.nickname_requests.get_nowait()
+            if new_name:
+                self.nickname = new_name
+                if self.table.mode == MODE_8BALL_LAN and self.lan_session is not None:
+                    self.lan_session.set_nickname(self.nickname)
+                else:
+                    self.table.set_player_names(p0=self.nickname)
+
+        while not self.profile_requests.empty():
+            new_name, new_avatar = self.profile_requests.get_nowait()
+            if new_name:
+                self.nickname = new_name
+            if self.table.mode == MODE_8BALL_LAN and self.lan_session is not None:
+                self.lan_session.set_profile(name=self.nickname, avatar=new_avatar)
+            elif new_name:
+                self.table.set_player_names(p0=self.nickname)
+
+        while not self.bubble_requests.empty():
+            slot, sender, text, is_self = self.bubble_requests.get_nowait()
+            self.show_speech_bubble(slot, sender, text, is_self=is_self)
+
+        while not self.sticker_bubble_requests.empty():
+            slot, sender, b64, is_self = self.sticker_bubble_requests.get_nowait()
+            self.show_sticker_bubble(slot, sender, b64, is_self=is_self)
+
+        while not self.spin_requests.empty():
+            sx, sy = self.spin_requests.get_nowait()
+            if self.table.is_local_turn() or self.table.mode != MODE_8BALL_LAN:
+                self.table.set_spin(sx, sy)
+
+        lan_changed = False
+        new_session = None
+        while not self.lan_requests.empty():
+            new_session = self.lan_requests.get_nowait()
+            lan_changed = True
+        if lan_changed:
+            if self.lan_session is not None and self.lan_session is not new_session:
+                self.lan_session.close()
+            self.lan_session = new_session
+            self.danmaku_items.clear()
+            self.restart_requested.clear()
+            if new_session is not None:
+                self.mode = MODE_8BALL_LAN
+                snap = new_session.room_snapshot()
+                self.table.set_mode(
+                    MODE_8BALL_LAN,
+                    lan_role=new_session.role,
+                    guide_allowed=new_session.guide_allowed,
+                    match_started=bool(snap['match_started']),
+                )
+                self.table.lan_connected = (True if new_session.role == 'host' else new_session.connected)
+                self._sync_room_roster(new_session)
+                self.rebuild_ball_sprites()
+                self.hide_transient_layers()
+                self.pointer = TablePointer()
+                self.last_lan_sync = 0.0
+                self.last_lan_state_sig = None
+            elif self.table.mode == MODE_8BALL_LAN:
+                self.mode = MODE_8BALL_AI
+                self.table.set_mode(MODE_8BALL_AI, player_names=self._default_names_for_mode(MODE_8BALL_AI))
+                self.rebuild_ball_sprites()
+                self.hide_transient_layers()
+                self.pointer = TablePointer()
+
+        mode_changed = False
+        while not self.mode_requests.empty():
+            self.mode = self.mode_requests.get_nowait()
+            mode_changed = True
+        if mode_changed:
+            if self.lan_session is not None and self.mode != MODE_8BALL_LAN:
+                self.lan_session.close()
+                self.lan_session = None
+            self.danmaku_items.clear()
+            self.restart_requested.clear()
+            self.table.set_mode(self.mode, player_names=self._default_names_for_mode(self.mode))
+            self.rebuild_ball_sprites()
+            self.hide_transient_layers()
+            self.pointer = TablePointer()
+        elif self.restart_requested.is_set():
+            self.restart_requested.clear()
+            if self.table.mode == MODE_8BALL_LAN and self.table.lan_role == 'guest':
+                if self.lan_session is not None and self.lan_session.connected and self.table.lan_local_player is not None:
+                    self.lan_session.send({'type': 'restart'})
+            else:
+                self.table.reset()
+                if self.table.mode == MODE_8BALL_LAN and self.lan_session is not None:
+                    self.table.lan_connected = True
+                    self._sync_room_roster(self.lan_session)
+                    if self.table.rules is not None and self.table.lan_match_started:
+                        self.table.rules.notice = f'新的一局！{self.table.rules.player_name(0)} 先开球'
+                if self.table.is_eight_ball:
+                    self.rebuild_ball_sprites()
+                else:
+                    self.drawn = [None] * len(self.items)
+                self.hide_transient_layers()
+                self.pointer = TablePointer()
+                if self.table.mode == MODE_8BALL_LAN and self.lan_session is not None and self.lan_session.connected:
+                    self.lan_session.send(self.table.export_lan_state())
+                    self.last_lan_sync = now
+
+    def _pump_lan(self, now):
+        session = self.lan_session
+        if session is None or self.table.mode != MODE_8BALL_LAN:
+            return
+        for msg in session.drain():
+            kind = msg.get('type')
+            if kind == 'danmaku':
+                sender = str(msg.get('sender') or '观战')
+                text = str(msg.get('text') or '').strip()
+                if text:
+                    is_self = (msg.get('sender_id') == session.client_id)
+                    is_spec = bool(msg.get('spectator', True))
+                    seat = msg.get('seat')
+                    self.chat_events.put({
+                        'kind': 'text',
+                        'sender': sender,
+                        'avatar': msg.get('avatar') or '',
+                        'text': text,
+                        'is_self': is_self,
+                        'spectator': is_spec,
+                        'seat': seat,
+                        'ts': time.time(),
+                    })
+                    if not is_spec and seat in (0, 1):
+                        local_seat = self.table.lan_local_player
+                        if local_seat in (0, 1):
+                            slot = 'bottom' if seat == local_seat else 'left'
+                        else:
+                            # Spectator view: Seat 0 is on the left, Seat 1 is on the bottom.
+                            slot = 'left' if seat == 0 else 'bottom'
+                        self.show_speech_bubble(slot, sender, text, is_self=is_self)
+                    else:
+                        self.add_danmaku(sender, text, is_self=is_self, is_spectator=True)
+                continue
+
+            if kind == 'sticker':
+                sender = str(msg.get('sender') or '玩家')
+                b64 = str(msg.get('b64') or '')
+                sid = str(msg.get('sticker_id') or '')
+                fmt = str(msg.get('fmt') or 'png')
+                if b64 and sid:
+                    is_self = (msg.get('sender_id') == session.client_id)
+                    is_spec = bool(msg.get('spectator', True))
+                    seat = msg.get('seat')
+                    self.chat_events.put({
+                        'kind': 'sticker',
+                        'sender': sender,
+                        'avatar': msg.get('avatar') or '',
+                        'sticker_id': sid,
+                        'fmt': fmt,
+                        'b64': b64,
+                        'is_self': is_self,
+                        'spectator': is_spec,
+                        'seat': seat,
+                        'ts': time.time(),
+                    })
+                    if not is_spec and seat in (0, 1):
+                        local_seat = self.table.lan_local_player
+                        if local_seat in (0, 1):
+                            slot = 'bottom' if seat == local_seat else 'left'
+                        else:
+                            slot = 'left' if seat == 0 else 'bottom'
+                        self.show_sticker_bubble(slot, sender, b64, is_self=is_self)
+                    else:
+                        self.add_sticker_danmaku(sender, b64, is_self=is_self)
+                continue
+
+            if kind == 'gift':
+                gift = str(msg.get('gift') or '')
+                target_seat = msg.get('target_seat')
+                if gift in ('flower', 'egg') and target_seat in (0, 1):
+                    self.chat_events.put({
+                        'kind': 'gift',
+                        'sender': str(msg.get('sender') or '玩家'),
+                        'avatar': msg.get('avatar') or '',
+                        'target_seat': int(target_seat),
+                        'target_name': str(msg.get('target_name') or f'{int(target_seat) + 1}号位'),
+                        'gift': gift,
+                        'is_self': (msg.get('sender_id') == session.client_id),
+                        'spectator': False,
+                        'ts': time.time(),
+                    })
+                continue
+
+            if session.role == 'host':
+                snap = session.room_snapshot()
+                seats = snap['seats']
+                if kind == 'room_update':
+                    self.table.lan_connected = True
+                    self._sync_room_roster(session)
+                    if session.connected:
+                        session.send(self.table.export_lan_state())
+                        self.last_lan_sync = now
+                elif kind == '_connected':
+                    self.table.lan_connected = True
+                    self._sync_room_roster(session)
+                    session.send(self.table.export_lan_state())
+                    self.last_lan_sync = now
+                    self.lan_events.put(('connected', msg.get('addr')))
+                elif kind == '_start_match':
+                    self.table.lan_connected = True
+                    self._sync_room_roster(session)
+                    self.table.reset()
+                    self.table.lan_connected = True
+                    self._sync_room_roster(session)
+                    if self.table.rules is not None:
+                        self.table.rules.notice = f'对局开始！{self.table.rules.player_name(0)} 先开球'
+                    self.rebuild_ball_sprites()
+                    self.hide_transient_layers()
+                    self.pointer = TablePointer()
+                    session.send(self.table.export_lan_state())
+                    self.last_lan_sync = now
+                elif kind == '_return_lobby':
+                    self._sync_room_roster(session)
+                    self.hide_transient_layers()
+                    self.pointer = TablePointer()
+                    if session.connected:
+                        session.send(self.table.export_lan_state())
+                        self.last_lan_sync = now
+                elif kind == '_peer_left':
+                    self._sync_room_roster(session)
+                    if msg.get('was_seated') and self.table.rules is not None:
+                        self.table.rules.notice = f'{msg.get("name", "玩家")} 离开座位，已返回选座大厅'
+                    if session.connected:
+                        session.send(self.table.export_lan_state())
+                        self.last_lan_sync = now
+                elif kind in ('aim', 'shoot', 'place_white', 'restart'):
+                    sender_cid = msg.get('_from')
+                    if sender_cid not in seats:
+                        continue
+                    seat_idx = seats.index(sender_cid)
+                    if kind == 'aim':
+                        self.table.apply_remote_aim(
+                            float(msg.get('dx', 1.0)),
+                            float(msg.get('dy', 0.0)),
+                            float(msg.get('charge', 0.0)),
+                            msg.get('spin'),
+                            player_index=seat_idx,
+                        )
+                    elif kind == 'shoot':
+                        self.table.apply_remote_shoot(
+                            float(msg.get('dx', 1.0)),
+                            float(msg.get('dy', 0.0)),
+                            float(msg.get('power', 0.3)),
+                            msg.get('spin'),
+                            now,
+                            player_index=seat_idx,
+                        )
+                    elif kind == 'place_white':
+                        self.table.apply_remote_place_white(
+                            float(msg.get('nx', 0.2)),
+                            float(msg.get('ny', 0.5)),
+                            player_index=seat_idx,
+                        )
+                    elif kind == 'restart' and self.table.lan_match_started:
+                        self.table.reset()
+                        self.table.lan_connected = True
+                        self._sync_room_roster(session)
+                        if self.table.rules is not None:
+                            self.table.rules.notice = f'{self.table.rules.player_name(seat_idx)} 发起重开！{self.table.rules.player_name(0)} 先开球'
+                        self.rebuild_ball_sprites()
+                        self.hide_transient_layers()
+                        self.pointer = TablePointer()
+                        session.send(self.table.export_lan_state())
+                        self.last_lan_sync = now
+            else:
+                latest_state = None
+                if kind == 'welcome':
+                    self.table.lan_connected = True
+                    self.table.guide_allowed = bool(msg.get('guide_allowed', True))
+                    self.lan_events.put(('welcome', msg))
+                elif kind == 'room_update':
+                    self.table.lan_connected = True
+                    self._sync_room_roster(session)
+                elif kind == 'state':
+                    latest_state = msg
+                elif kind in ('_disconnected', 'bye', 'busy'):
+                    self.table.lan_connected = False
+                    reason = str(msg.get('reason') or session.disconnect_reason or '与房主的连接已断开')
+                    if self.table.rules is not None:
+                        self.table.rules.notice = reason
+                    self.lan_events.put(('disconnected', reason))
+                if latest_state is not None:
+                    self._pending_guest_state = latest_state
+        if session.role == 'guest' and getattr(self, '_pending_guest_state', None) is not None:
+            msg = self._pending_guest_state
+            self._pending_guest_state = None
+            self.table.lan_connected = True
+            prev_turn = self.table.rules.current_player if self.table.rules is not None else None
+            rack_changed = self.table.apply_lan_state(msg)
+            new_turn = self.table.rules.current_player if self.table.rules is not None else None
+            if rack_changed:
+                self.rebuild_ball_sprites()
+                self.hide_transient_layers()
+                self.pointer = TablePointer()
+            elif prev_turn is not None and new_turn != prev_turn:
+                self.pointer = TablePointer()
+
+    def _broadcast_host_state(self, now):
+        session = self.lan_session
+        if session is None or session.role != 'host' or not session.connected:
+            return
+        rules = self.table.rules
+        sig = (self.table.round_serial, self.table.state,
+               rules.current_player if rules else 0, self.table.shots)
+        # 60 Hz while balls are in motion for silky-smooth seat 2 & spectator animation; 15 Hz when idle.
+        interval = (1 / 60) if self.table.state in ('stroke', 'rolling') else (1 / 15)
+        if sig != self.last_lan_state_sig or now - self.last_lan_sync >= interval:
+            session.send(self.table.export_lan_state())
+            self.last_lan_sync = now
+            self.last_lan_state_sig = sig
+
+    def _send_guest_aim(self, now):
+        session = self.lan_session
+        if session is None or session.role != 'guest' or not session.connected:
+            return
+        if self.table.is_local_turn() and self.table.state == 'ready' and now - self.last_guest_aim_sync >= 0.04:
+            key = (
+                round(self.table.aim[0], 4),
+                round(self.table.aim[1], 4),
+                round(self.table.charge, 3),
+                round(self.table.spin[0], 2),
+                round(self.table.spin[1], 2),
+            )
+            if key != self.last_guest_aim_key:
+                session.send({
+                    'type': 'aim',
+                    'dx': key[0],
+                    'dy': key[1],
+                    'charge': key[2],
+                    'spin': [key[3], key[4]],
+                })
+                self.last_guest_aim_key = key
+                self.last_guest_aim_sync = now
 
     def read_pointer(self, now):
         """Suspend only an access-denied cursor read; unrelated failures stay visible."""
@@ -783,7 +1423,8 @@ class BilliardsOverlay:
             over_credit = False
         self.update_credit_pointer(x, y, down, over_credit)
         self.update_round_action_pointer(x, y, down, on_desktop)
-        self.pointer.update(self.table, now, x, y, down, on_desktop)
+        sender = self.lan_session.send if (self.lan_session is not None and self.lan_session.connected) else None
+        self.pointer.update(self.table, now, x, y, down, on_desktop, lan_sender=sender)
 
     def update_round_action_pointer(self, x, y, down, on_desktop):
         serial = self.table.round_serial
@@ -821,6 +1462,20 @@ class BilliardsOverlay:
         transition = self.transition
         transition['elapsed'] += max(0, min(0.05, dt))
         for index, (hwnd, origin) in enumerate(zip(self.windows, transition['origins'])):
+            if index + 1 in self.table.inactive_indices:
+                # Extra desktop icons beyond 15 fade out in place during 8-ball intro.
+                t = max(0, min(1, transition['elapsed'] / (INTRO_DURATION * .45)))
+                fade_alpha = round(255 * (1 - t))
+                if fade_alpha <= 2:
+                    self.present(hwnd, self.empty_frame, round(origin[0]), round(origin[1]))
+                    continue
+                cx, cy, width, height, _angle, _shift, _label = origin
+                width = max(1, round(width))
+                height = max(1, round(height))
+                picture = self.intro_sources[index].resize((width, height), Image.Resampling.BICUBIC)
+                picture.putalpha(picture.getchannel('A').point([v * fade_alpha // 255 for v in range(256)]))
+                self.present(hwnd, picture, round(cx - picture.width / 2), round(cy - picture.height / 2))
+                continue
             target = self.table.poses[index]
             t = max(0, min(1, (transition['elapsed'] - (index % 7) * INTRO_STAGGER) / INTRO_DURATION))
             ease = t * t * t * (10 + t * (-15 + 6 * t))
@@ -893,6 +1548,11 @@ class BilliardsOverlay:
             picture = picture.rotate(angle, Image.Resampling.BICUBIC, expand=True)
             if alpha < 255:
                 picture.putalpha(picture.getchannel('A').point([value * alpha // 255 for value in range(256)]))
+            if picture.width > BALL_CANVAS or picture.height > BALL_CANVAS:
+                cx0 = max(0, (picture.width - BALL_CANVAS) // 2)
+                cy0 = max(0, (picture.height - BALL_CANVAS) // 2)
+                picture = picture.crop((cx0, cy0, min(picture.width, cx0 + BALL_CANVAS),
+                                        min(picture.height, cy0 + BALL_CANVAS)))
             frame.alpha_composite(picture, ((BALL_CANVAS - picture.width) // 2,
                                             (BALL_CANVAS - picture.height) // 2))
             if ring:
@@ -933,7 +1593,8 @@ class BilliardsOverlay:
         self.position_layer(self.table_windows['guide'], win32con.HWND_BOTTOM)
         self.position_layer(self.table_windows['pockets'], win32con.HWND_BOTTOM)
         self.position_layer(self.table_windows['rail'], win32con.HWND_BOTTOM)
-        for part in ('white', 'cue', 'charge', 'round_actions'):
+        for part in ('white', 'placement', 'cue', 'charge', 'turn_banner', 'danmaku',
+                     'bubble_left', 'bubble_bottom', 'round_actions'):
             if part in self.table_windows:
                 self.position_layer(self.table_windows[part], win32con.HWND_TOP)
 
@@ -972,21 +1633,206 @@ class BilliardsOverlay:
                     self.position_layer(hwnd, win32con.HWND_TOP,
                                         win32con.SWP_SHOWWINDOW | win32con.SWP_NOZORDER)
                 self.white_position = position
-        cue = table.cue() if self.aim_visible else None
+        cue = (table.cue() if (self.aim_visible and (table.mode != MODE_8BALL_LAN or table.lan_match_started))
+               else None)
         if cue is None:
             if self.cue_key is not None:
                 win32gui.ShowWindow(self.table_windows['cue'], win32con.SW_HIDE)
                 self.cue_key = None
             return
-        key = tuple(round(value) for point in cue for value in point)
+        if table.is_eight_ball:
+            if table.mode == MODE_8BALL_PVP and table.rules is not None:
+                cue_owner = 'self' if table.rules.current_player == 0 else 'opponent'
+            else:
+                cue_owner = 'self' if table.is_local_turn() else 'opponent'
+        else:
+            cue_owner = 'default'
+        key = (cue_owner, *(round(value) for point in cue for value in point))
         if key == self.cue_key:
             return
         hwnd = self.table_windows.get('cue') or self.table_window('cue')
-        self.present(hwnd, *cue_art(cue, thickness=1.65))
+        self.present(hwnd, *cue_art(cue, thickness=1.65, owner=cue_owner))
         if self.cue_key is None:
             self.position_layer(hwnd, win32con.HWND_TOP,
                                 win32con.SWP_SHOWWINDOW | win32con.SWP_NOZORDER)
         self.cue_key = key
+
+    def draw_turn_banner(self):
+        table = self.table
+        show = (
+            not self.use_external_hud
+            and self.transition is None
+            and self.felt_visible
+            and table.is_eight_ball
+            and table.rules is not None
+        )
+        if not show:
+            if self.turn_banner_key is not None and 'turn_banner' in self.table_windows:
+                win32gui.ShowWindow(self.table_windows['turn_banner'], win32con.SW_HIDE)
+                self.turn_banner_key = None
+            return
+        rules = table.rules
+        is_lan = table.mode == MODE_8BALL_LAN
+        spectating = is_lan and table.local_player is None
+        local_idx = (table.local_player if table.local_player is not None else 0) if is_lan else 0
+        opp_idx = 1 - local_idx
+        self_name = rules.player_name(local_idx)
+        opp_name = rules.player_name(opp_idx)
+        is_self_turn = (rules.current_player == local_idx)
+        waiting_text = ''
+        tag_text = ''
+        if table.state == 'finished' and rules.winner is not None:
+            is_self_turn = (rules.winner == local_idx)
+            winner_name = self_name if is_self_turn else opp_name
+            waiting_text = f'{winner_name} 获胜！'
+        elif is_lan and not table.lan_connected:
+            is_self_turn = True
+            waiting_text = '联机已断开'
+        elif is_lan and not table.lan_match_started:
+            is_self_turn = True
+            waiting_text = '房间选座中（点「局域网」选座/开局）'
+        else:
+            alive = table.alive_ball_numbers()
+            target = rules.target_group_for(rules.current_player, alive)
+            tag_text = '攻打黑8' if target == 'eight' else group_label(target)
+            if table.state == 'ball_in_hand':
+                tag_text = f'{tag_text} · 自由球'
+        spec_count = table.lan_spectator_count if is_lan else 0
+        key = (self_name, opp_name, is_self_turn, tag_text, waiting_text, spectating, spec_count)
+        if key == self.turn_banner_key:
+            return
+        hwnd = self.table_windows.get('turn_banner') or self.table_window('turn_banner')
+        self.present(hwnd, *turn_banner_art(
+            table, self_name, opp_name, is_self_turn, tag_text, waiting_text,
+            spectating=spectating, spectator_count=spec_count,
+        ))
+        if self.turn_banner_key is None:
+            self.position_layer(hwnd, win32con.HWND_TOP, win32con.SWP_SHOWWINDOW)
+        self.turn_banner_key = key
+
+    def draw_danmaku(self, dt):
+        if self.danmaku_items:
+            step_dt = max(0.0, min(0.05, dt))
+            alive = []
+            for item in self.danmaku_items:
+                item['x'] -= item['speed'] * step_dt
+                if item['x'] + item['sprite'].width > -12:
+                    alive.append(item)
+            self.danmaku_items = alive
+        if not self.danmaku_items or self.transition is not None or self.hidden:
+            if self.danmaku_visible and 'danmaku' in self.table_windows:
+                win32gui.ShowWindow(self.table_windows['danmaku'], win32con.SW_HIDE)
+                self.danmaku_visible = False
+            return
+        now = time.perf_counter()
+        if self.danmaku_visible and now - self.danmaku_drawn < 1 / 45:
+            return
+        lane_height = max(32, min(44, round(self.table.height / 20)))
+        strip = danmaku_strip_art(self.table.width, lane_height, 3, self.danmaku_items)
+        hwnd = self.table_windows.get('danmaku') or self.table_window('danmaku')
+        left, top, _, _ = self.table.bounds
+        self.present(hwnd, strip, round(left), round(top + 8))
+        if not self.danmaku_visible:
+            self.position_layer(hwnd, win32con.HWND_TOP, win32con.SWP_SHOWWINDOW)
+            self.danmaku_visible = True
+        self.danmaku_drawn = now
+
+    def draw_bubbles(self, now):
+        """Render expanding speech bubbles anchored to the left opponent and bottom self avatars."""
+        pop_dur = 0.24
+        hold_dur = 5.0
+        fade_dur = 0.45
+        total_dur = pop_dur + hold_dur + fade_dur
+        left_b, top_b, right_b, bottom_b = self.primary_bounds
+
+        for slot in ('left', 'bottom'):
+            part = f'bubble_{slot}'
+            item = self.bubbles.get(slot)
+            if item is None or self.transition is not None or self.hidden or not self.felt_visible:
+                if self.bubble_visible[slot] and part in self.table_windows:
+                    win32gui.ShowWindow(self.table_windows[part], win32con.SW_HIDE)
+                    self.bubble_visible[slot] = False
+                continue
+
+            age = now - item['started']
+            if age >= total_dur:
+                self.bubbles[slot] = None
+                if self.bubble_visible[slot] and part in self.table_windows:
+                    win32gui.ShowWindow(self.table_windows[part], win32con.SW_HIDE)
+                    self.bubble_visible[slot] = False
+                continue
+
+            is_gif = (item.get('kind') == 'sticker' and len(item.get('frames', ())) > 1)
+            gif_idx = 0
+            if is_gif:
+                elapsed_ms = int(age * 1000) % item['total_ms']
+                acc = 0
+                for idx, dur in enumerate(item['durations']):
+                    acc += dur
+                    if elapsed_ms < acc:
+                        gif_idx = idx
+                        break
+
+            animating = (age < pop_dur) or (age > pop_dur + hold_dur)
+            gif_changed = is_gif and (gif_idx != item.get('last_frame_idx', -1))
+            if self.bubble_visible[slot] and not animating and not gif_changed and self.bubble_drawn[slot] > 0:
+                continue
+            if self.bubble_visible[slot] and animating and now - self.bubble_drawn[slot] < 1 / 50:
+                continue
+
+            if age < pop_dur:
+                t = max(0.0, min(1.0, age / pop_dur))
+                # Cubic ease-out expansion from avatar toward table center
+                sc = 0.22 + 0.78 * (1.0 - (1.0 - t) ** 3)
+                alpha_mul = min(1.0, 0.35 + 0.65 * t)
+            elif age <= pop_dur + hold_dur:
+                sc = 1.0
+                alpha_mul = 1.0
+            else:
+                t = max(0.0, min(1.0, (age - pop_dur - hold_dur) / fade_dur))
+                sc = 1.0
+                alpha_mul = max(0.0, 1.0 - t)
+
+            direction = 'right' if slot == 'left' else 'up'
+            if item.get('kind') == 'sticker':
+                item['last_frame_idx'] = gif_idx
+                frame, tip_x, tip_y = sticker_bubble_art(
+                    item['sender'], item['frames'][gif_idx], item['color'],
+                    direction=direction, scale_progress=sc, alpha_mul=alpha_mul,
+                )
+            else:
+                frame, tip_x, tip_y = speech_bubble_art(
+                    item['sender'], item['text'], item['color'],
+                    direction=direction, scale_progress=sc, alpha_mul=alpha_mul,
+                )
+
+            anchor_screen = self.bubble_anchors_screen.get(slot)
+            if anchor_screen is not None:
+                ax, ay = win32gui.ScreenToClient(self.parent, anchor_screen)
+            elif slot == 'left':
+                ax = left_b + 122
+                ay = top_b + (bottom_b - top_b) // 2
+            else:
+                ax = left_b + int((right_b - left_b) * 0.22)
+                ay = bottom_b - 68
+
+            # Slide slightly outward toward felt center as it pops in
+            push = round((1.0 - sc) * 14)
+            if slot == 'left':
+                ox = ax - tip_x - push
+                oy = ay - tip_y
+            else:
+                ox = ax - tip_x
+                oy = ay - tip_y + push
+
+            ox = max(left_b + 4, min(right_b - frame.width - 4, ox))
+            oy = max(top_b + 4, min(bottom_b - frame.height - 4, oy))
+            hwnd = self.table_windows.get(part) or self.table_window(part)
+            self.present(hwnd, frame, ox, oy)
+            if not self.bubble_visible[slot]:
+                self.position_layer(hwnd, win32con.HWND_TOP, win32con.SWP_SHOWWINDOW)
+                self.bubble_visible[slot] = True
+            self.bubble_drawn[slot] = now
 
     def background_luma(self, x, y):
         """Wallpaper brightness (0-255) under a table point, or None without a readable wallpaper."""
@@ -997,8 +1843,43 @@ class BilliardsOverlay:
         width, height = self.luma_map.size
         return self.luma_map.getpixel((px, py)) if 0 <= px < width and 0 <= py < height else None
 
+    def draw_ball_in_hand(self):
+        show = (
+            self.transition is None
+            and self.table.state == 'ball_in_hand'
+            and self.table.is_local_turn()
+            and self.pointer.over_table
+            and self.pointer.cursor is not None
+        )
+        if not show:
+            if self.placement_key is not None and 'placement' in self.table_windows:
+                win32gui.ShowWindow(self.table_windows['placement'], win32con.SW_HIDE)
+                self.placement_key = None
+            return
+        cx, cy = self.pointer.cursor
+        valid = self.table.can_place_white(cx, cy)
+        key = (round(cx), round(cy), valid)
+        if key == self.placement_key:
+            return
+        frame = self.placement_frames.get(valid)
+        if frame is None:
+            frame = ball_in_hand_art(self.table.white_radius, valid=valid)
+            self.placement_frames[valid] = frame
+        hwnd = self.table_windows.get('placement') or self.table_window('placement')
+        self.present(hwnd, frame, round(cx - frame.width / 2), round(cy - frame.height / 2))
+        if self.placement_key is None:
+            self.position_layer(hwnd, win32con.HWND_TOP, win32con.SWP_SHOWWINDOW)
+        self.placement_key = key
+
     def draw_guide(self):
-        lines, circles = self.table.aim_preview() if self.aim_visible and self.guide_enabled and self.transition is None else ((), ())
+        show_guide = (
+            self.aim_visible
+            and self.guide_enabled
+            and self.table.guide_allowed
+            and self.transition is None
+            and self.table.is_local_turn()
+        )
+        lines, circles = self.table.aim_preview() if show_guide else ((), ())
         rounded = [(role, (round(x0), round(y0)), (round(x1), round(y1)))
                    for role, (x0, y0), (x1, y1) in lines]
         lines_key = tuple((role, start, end) for role, start, end in rounded if start != end)
@@ -1051,11 +1932,12 @@ class BilliardsOverlay:
                 self.round_actions_key = None
             return
         pressed = self.round_action_pressed[1] if self.round_action_pressed else None
-        key = (self.table.round_serial, self.round_action_hover, pressed)
+        headline = self.table.rules.win_reason if (self.table.is_eight_ball and self.table.rules is not None) else ''
+        key = (self.table.round_serial, self.round_action_hover, pressed, headline)
         if key == self.round_actions_key:
             return
         hwnd = self.table_windows.get('round_actions') or self.table_window('round_actions')
-        self.present(hwnd, *round_actions_art(self.table, self.round_action_hover, pressed))
+        self.present(hwnd, *round_actions_art(self.table, self.round_action_hover, pressed, headline=headline))
         self.position_layer(hwnd, win32con.HWND_TOP, win32con.SWP_SHOWWINDOW)
         self.round_actions_key = key
 
@@ -1071,6 +1953,10 @@ class BilliardsOverlay:
         self.guide_drawn = 0.0
         self.cue_key = None
         self.charge_key = None
+        self.placement_key = None
+        self.turn_banner_key = None
+        self.danmaku_visible = False
+        self.bubble_visible = {'left': False, 'bottom': False}
         self.white_position = None
         self.round_actions_key = None
 
@@ -1095,6 +1981,9 @@ class BilliardsOverlay:
         self.surfaces[hwnd].present(frame, x, y)
 
     def close(self):
+        if self.lan_session is not None:
+            self.lan_session.close()
+            self.lan_session = None
         if self.was_visible and win32gui.IsWindow(self.listview):
             win32gui.ShowWindow(self.listview, win32con.SW_SHOWNA)
         self.clear_table()

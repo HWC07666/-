@@ -49,15 +49,15 @@ VSVersionInfo(
       [
       StringTable(
         '080404B0',
-        [StringStruct('CompanyName', 'LXG'),
-        StringStruct('FileDescription', '桌面图标台球'),
+        [StringStruct('CompanyName', '摸鱼大王'),
+        StringStruct('FileDescription', '摸鱼台球'),
         StringStruct('FileVersion', '{version}'),
-        StringStruct('InternalName', 'DesktopIconBilliards'),
-        StringStruct('LegalCopyright', 'by LXG'),
-        StringStruct('OriginalFilename', 'DesktopIconBilliards-{version}-win-x64.exe'),
-        StringStruct('ProductName', '桌面图标台球'),
+        StringStruct('InternalName', 'MoyuBilliards'),
+        StringStruct('LegalCopyright', 'by 摸鱼大王'),
+        StringStruct('OriginalFilename', '摸鱼台球.exe'),
+        StringStruct('ProductName', '摸鱼台球'),
         StringStruct('ProductVersion', '{version}'),
-        StringStruct('Comments', 'by LXG')])
+        StringStruct('Comments', '摸鱼台球 by 摸鱼大王')])
       ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]

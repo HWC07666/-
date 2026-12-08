@@ -43,7 +43,7 @@ base_dir = SPECPATH
 entry_script = os.path.join(base_dir, 'app.pyw')
 icon_path = os.path.join(base_dir, 'assets', 'desktop-icon-billiards.ico')
 
-exe_name = f'DesktopIconBilliards-{version}-win-x64'
+exe_name = '摸鱼台球'
 if not os.path.isfile(icon_path):
     raise SystemExit(f'Icon asset is missing: {icon_path}')
 
@@ -61,6 +61,16 @@ a = Analysis(
         'dib.watchdog',
         # The GUI behind app.pyw (imported lazily in main()).
         'dib.ui',
+        'dib.eight_ball',
+        'dib.lan',
+        'dib.autoupdate',
+        'dib.profile',
+        'dib.hud',
+        'dib.stickers',
+        'dib.pixel_art',
+        'dib.moyu_game',
+        'dib.effects',
+        'dib.chat_ui',
         # comtypes creates its submodules dynamically at runtime.
         'comtypes.stream',
     ],

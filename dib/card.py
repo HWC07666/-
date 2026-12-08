@@ -147,7 +147,7 @@ def render_card(view, *, when=None, credit='', site=''):
         canvas.alpha_composite(logo, (margin, 82 * s))
     except OSError:
         pass
-    draw.text((margin + 104 * s, 82 * s), '桌面图标台球', font=cjk(46 * s, bold=True), fill=TEXT)
+    draw.text((margin + 104 * s, 82 * s), '摸鱼台球', font=cjk(46 * s, bold=True), fill=TEXT)
     draw.text((margin + 106 * s, 144 * s), '把桌面图标打成一局台球', font=cjk(24 * s), fill=MUTED)
     when = when or time.localtime()
     draw.text((width - margin, 92 * s), time.strftime('%Y.%m.%d', when), font=numerals(26 * s), fill=MUTED, anchor='ra')
@@ -255,7 +255,7 @@ def save_card(image, directory=None, when=None):
     """Write the card as a PNG and return its path."""
     directory = Path(directory) if directory else pictures_directory()
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f'桌面图标台球-成绩-{time.strftime("%Y%m%d-%H%M%S", when or time.localtime())}.png'
+    path = directory / f'摸鱼台球-成绩-{time.strftime("%Y%m%d-%H%M%S", when or time.localtime())}.png'
     image.save(path, 'PNG', optimize=True)
     return path
 

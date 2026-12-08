@@ -10,6 +10,18 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from .body import Body
+from .eight_ball import (
+    ALL_MODES,
+    MODE_8BALL_AI,
+    MODE_8BALL_LAN,
+    MODE_8BALL_PVP,
+    MODE_CLASSIC,
+    EightBallRules,
+    ball_group,
+    choose_ai_ball_in_hand,
+    plan_ai_shot,
+    standard_rack_numbers,
+)
 
 # How long a sinking icon keeps its exit animation.
 EXIT_SECONDS = .62
@@ -18,6 +30,38 @@ RAIL_REBOUND = .88
 BALL_IMPULSE = .96
 ROLLING_DRAG = .45
 STOP_SPEED = .008
+FOLLOW_DURATION = .14
+AI_PLACE_DELAY = .55
+AI_AIM_SECONDS = .65
+AI_CHARGE_SECONDS = .55
+
+
+def clamp_spin(sx: float, sy: float) -> tuple[float, float]:
+    """Clamp cue hit-point ``(sx, sy)`` into the playable cue-ball disk (radius 0.85)."""
+    mag = math.hypot(sx, sy)
+    limit = 0.85
+    if mag > limit:
+        scale = limit / mag
+        return sx * scale, sy * scale
+    if mag < 0.06:
+        return 0.0, 0.0
+    return float(sx), float(sy)
+
+
+def spin_label(sx: float, sy: float) -> str:
+    """Short Chinese label describing the current English / follow / draw setting."""
+    if abs(sx) < 0.12 and abs(sy) < 0.12:
+        return '中杆'
+    parts = []
+    if sy >= 0.18:
+        parts.append('高杆')
+    elif sy <= -0.18:
+        parts.append('低杆')
+    if sx <= -0.18:
+        parts.append('左塞')
+    elif sx >= 0.18:
+        parts.append('右塞')
+    return '+'.join(parts) if parts else '微调'
 
 
 @dataclass(frozen=True)
@@ -31,6 +75,28 @@ class RoundSnapshot:
     play_ms: int
     shots: int
     first_shot_at: float | None
+    mode: str = MODE_CLASSIC
+    current_player: int = 0
+    player_name: str = ''
+    p1_group: str | None = None
+    p2_group: str | None = None
+    solids_left: int = 0
+    stripes_left: int = 0
+    eight_alive: bool = False
+    winner: int | None = None
+    win_reason: str = ''
+    notice: str = ''
+    ai_turn: bool = False
+    foul: bool = False
+    spin: tuple[float, float] = (0.0, 0.0)
+    local_player: int | None = None
+    lan_role: str = ''
+    lan_connected: bool = False
+    lan_match_started: bool = True
+    lan_member_count: int = 1
+    lan_spectator_count: int = 0
+    guide_allowed: bool = True
+    player_names: tuple[str, str] = ('玩家1', '玩家2')
 
     @property
     def round_seconds(self):
@@ -40,8 +106,10 @@ class RoundSnapshot:
 class BilliardsMotion:
     """Positions and physics of the white ball and the desktop icon rack."""
 
-    def __init__(self, work_area, sizes):
+    def __init__(self, work_area, sizes, mode=MODE_CLASSIC, player_names=None):
         self.sizes = sizes
+        self.mode = mode
+        self.custom_player_names = list(player_names) if player_names else None
         # The game is always drawn directly on the desktop and always manual.
         self.desktop = True
         self.manual = True
@@ -50,8 +118,9 @@ class BilliardsMotion:
         width = right - left
         height = bottom - top
         # Fit a 2:1 playing surface inside the work area, including portrait and
-        # ultrawide displays. Keep the existing margins for pockets and controls.
-        table_height = max(1, math.floor(min(width * .88 / 2, height * .82)))
+        # ultrawide displays. Leave generous top/bottom margins so the compact
+        # top toolbar never overlaps the upper pockets.
+        table_height = max(1, math.floor(min(width * .86 / 2, height * .76)))
         table_width = table_height * 2
         x = round(left + (width - table_width) / 2)
         y = round(top + (height - table_height) / 2)
@@ -63,22 +132,89 @@ class BilliardsMotion:
         self.pockets = ((left, top), (mid, top), (right, top),
                         (left, bottom), (mid, bottom), (right, bottom))
         self.pocket_radius = min(49, max(18, self.height * .047))
-        count = len(sizes)
-        columns = max(1, math.ceil((math.sqrt(8 * count + 1) - 1) / 2))
+        # Counts every (re)started round so observers can tell rounds apart.
+        self.round_serial = 0
+        self.snapshot_sink = None
+        self.lan_role = ''  # '', 'host', 'guest'
+        self.lan_connected = False
+        self.lan_local_player = None
+        self.lan_match_started = True
+        self.lan_member_count = 1
+        self.lan_spectator_count = 0
+        self.guide_allowed = True
+        self._guest_extrap_age = 0.0
+        self._build_layout()
+        self.reset()
+
+    @property
+    def is_eight_ball(self):
+        return self.mode in (MODE_8BALL_AI, MODE_8BALL_PVP, MODE_8BALL_LAN)
+
+    @property
+    def local_player(self):
+        if self.mode != MODE_8BALL_LAN:
+            return None
+        return self.lan_local_player
+
+    def is_local_turn(self):
+        if self.mode == MODE_8BALL_LAN:
+            return bool(
+                self.lan_connected
+                and self.lan_match_started
+                and self.rules is not None
+                and self.lan_local_player is not None
+                and self.rules.current_player == self.lan_local_player
+            )
+        return not self.is_ai_turn()
+
+    def _build_layout(self):
+        left, top, right, bottom = self.bounds
+        total = len(self.sizes)
+        active = min(15, total) if self.is_eight_ball else total
+        self.active_icon_count = active
+        columns = max(1, math.ceil((math.sqrt(8 * active + 1) - 1) / 2))
         pitch = min(94, self.width * .45 / (columns + .5), self.height * .79 / columns)
         self.tile = min(64, pitch * .70)
         self.radius = pitch * .46
         self.white_radius = min(25, self.radius * .9)
         self.rack = []
         for column in range(columns):
-            depth = min(column + 1, count - len(self.rack))
+            depth = min(column + 1, active - len(self.rack))
             for i in range(depth):
                 x = left + self.width * .52 + column * pitch * .84
                 y = (top + bottom) / 2 + (i - (depth - 1) / 2) * pitch * .95
                 self.rack.append((x, y))
-        # Counts every (re)started round so observers can tell rounds apart.
-        self.round_serial = 0
-        self.snapshot_sink = None
+        # Inactive icons (when desktop has >15 icons in 8-ball mode) keep valid placeholder coords.
+        off_x, off_y = left - 500.0, top - 500.0
+        while len(self.rack) < total:
+            self.rack.append((off_x, off_y))
+
+    def set_player_names(self, p0=None, p1=None):
+        if self.custom_player_names is None:
+            self.custom_player_names = list(self.rules.player_names) if self.rules is not None else ['玩家1', '玩家2']
+        if p0 is not None and str(p0).strip():
+            self.custom_player_names[0] = str(p0).strip()[:16]
+        if p1 is not None and str(p1).strip():
+            self.custom_player_names[1] = str(p1).strip()[:16]
+        if self.rules is not None:
+            self.rules.set_player_names(self.custom_player_names[0], self.custom_player_names[1])
+        if self.snapshot_sink is not None:
+            self.snapshot_sink(self.snapshot())
+
+    def set_mode(self, mode, *, lan_role='', guide_allowed=True, player_names=None, match_started=True):
+        if mode not in ALL_MODES:
+            raise ValueError(f'Unknown mode: {mode!r}')
+        self.mode = mode
+        self.lan_role = lan_role if mode == MODE_8BALL_LAN else ''
+        self.lan_connected = False
+        self.lan_local_player = (0 if self.lan_role == 'host' else 1 if self.lan_role == 'guest' else None)
+        self.lan_match_started = bool(match_started) if mode == MODE_8BALL_LAN else True
+        self.lan_member_count = 1
+        self.lan_spectator_count = 0
+        self.guide_allowed = bool(guide_allowed) if mode == MODE_8BALL_LAN else True
+        if player_names is not None:
+            self.custom_player_names = list(player_names)
+        self._build_layout()
         self.reset()
 
     def reset(self):
@@ -87,6 +223,22 @@ class BilliardsMotion:
         self.icons = [Body(x, y, self.radius, self.bounds) for x, y in self.rack]
         self.bodies = [self.white, *self.icons]
         self.sunk = set()
+        self.inactive_indices = set()
+        self.ball_numbers = [0] * len(self.icons)
+        self.body_numbers = {}
+        if self.is_eight_ball:
+            self.rules = EightBallRules(self.mode, player_names=self.custom_player_names)
+            rack_nums = standard_rack_numbers()
+            for idx in range(len(self.icons)):
+                if idx < self.active_icon_count:
+                    num = rack_nums[idx]
+                    self.ball_numbers[idx] = num
+                    self.body_numbers[id(self.icons[idx])] = num
+                else:
+                    self.sunk.add(idx + 1)
+                    self.inactive_indices.add(idx + 1)
+        else:
+            self.rules = None
         self.white_sunk = False
         self.exits = {}
         self.state = 'ready'
@@ -101,27 +253,110 @@ class BilliardsMotion:
         self.stroke = 0.
         self.power = 0.
         self.charge = 0.
+        self.spin = (0.0, 0.0)
+        self.cue_spin_x = 0.0
+        self.cue_spin_y = 0.0
+        self.cue_strike_dir = (1.0, 0.0)
+        self.cue_follow_vx = 0.0
+        self.cue_follow_vy = 0.0
+        self.cue_follow_timer = 0.0
+        self.cue_spin_hit_applied = False
         self.break_shot = True
+        self.shot_was_break = False
+        self.shot_first_hit = None
+        self.shot_pocketed = []
+        self.shot_alive_before = set()
+        self._ai_plan = None
+        self._ai_aim_start = None
         self.aim = self._aim()
         self.poses = self._poses()
         if self.snapshot_sink is not None:
             self.snapshot_sink(self.snapshot())
 
+    def set_spin(self, sx: float, sy: float):
+        self.spin = clamp_spin(sx, sy)
+        if self.snapshot_sink is not None:
+            self.snapshot_sink(self.snapshot())
+
+    def reset_spin(self):
+        if self.spin != (0.0, 0.0):
+            self.spin = (0.0, 0.0)
+            if self.snapshot_sink is not None:
+                self.snapshot_sink(self.snapshot())
     @property
     def icon_count(self):
-        return len(self.icons)
+        return self.active_icon_count
+
+    def alive_ball_numbers(self):
+        if not self.is_eight_ball:
+            return set()
+        return {
+            self.ball_numbers[index - 1]
+            for index in range(1, self.active_icon_count + 1)
+            if index not in self.sunk
+        }
+
+    def legal_target_indices(self, player=None):
+        """Return 1-based icon indices that are legal first hits for ``player``."""
+        alive_indices = [
+            index for index in range(1, self.active_icon_count + 1)
+            if index not in self.sunk
+        ]
+        if not self.is_eight_ball or self.rules is None:
+            return alive_indices
+        who = self.rules.current_player if player is None else player
+        alive_nums = self.alive_ball_numbers()
+        return [
+            index for index in alive_indices
+            if self.rules.is_legal_first_hit(who, self.ball_numbers[index - 1], alive_nums, is_break=self.break_shot)
+        ]
+
+    def is_ai_turn(self):
+        return bool(self.is_eight_ball and self.rules is not None and self.rules.is_ai_player())
 
     def snapshot(self):
         """Only the owner thread may capture the live table; readers get frozen values."""
+        if self.is_eight_ball and self.rules is not None:
+            alive = self.alive_ball_numbers()
+            solids_left = sum(1 for n in alive if ball_group(n) == 'solid')
+            stripes_left = sum(1 for n in alive if ball_group(n) == 'stripe')
+            eight_alive = 8 in alive
+            return RoundSnapshot(
+                self.round_serial, self.state, self.icon_count,
+                self.pocketed_icons, self.play_ms, self.shots, self.first_shot_at,
+                mode=self.mode,
+                current_player=self.rules.current_player,
+                player_name=self.rules.player_name(self.rules.current_player),
+                p1_group=self.rules.groups[0],
+                p2_group=self.rules.groups[1],
+                solids_left=solids_left,
+                stripes_left=stripes_left,
+                eight_alive=eight_alive,
+                winner=self.rules.winner,
+                win_reason=self.rules.win_reason,
+                notice=self.rules.notice,
+                ai_turn=self.is_ai_turn(),
+                foul=self.rules.foul,
+                spin=self.spin,
+                local_player=self.local_player,
+                lan_role=self.lan_role,
+                lan_connected=self.lan_connected,
+                lan_match_started=self.lan_match_started,
+                lan_member_count=self.lan_member_count,
+                lan_spectator_count=self.lan_spectator_count,
+                guide_allowed=self.guide_allowed,
+                player_names=(self.rules.player_names[0], self.rules.player_names[1]),
+            )
         return RoundSnapshot(self.round_serial, self.state, self.icon_count,
-                             self.pocketed_icons, self.play_ms, self.shots, self.first_shot_at)
+                             self.pocketed_icons, self.play_ms, self.shots, self.first_shot_at,
+                             mode=self.mode, spin=self.spin, guide_allowed=True)
 
     def active_bodies(self):
         return [body for index, body in enumerate(self.bodies) if index not in self.sunk]
 
     @property
     def pocketed_icons(self):
-        return len(self.sunk) - (0 in self.sunk)
+        return len(self.sunk - self.inactive_indices) - (0 in self.sunk)
 
     @property
     def play_ms(self):
@@ -151,7 +386,11 @@ class BilliardsMotion:
 
     def _aim(self):
         x, y = self.white.x, self.white.y
-        targets = [body for index, body in enumerate(self.icons, 1) if index not in self.sunk]
+        if self.is_eight_ball:
+            legal = self.legal_target_indices()
+            targets = [self.icons[index - 1] for index in legal]
+        else:
+            targets = [body for index, body in enumerate(self.icons, 1) if index not in self.sunk]
         target = min(targets, key=lambda body: (body.x - x) ** 2 + (body.y - y) ** 2, default=None)
         if target is None:
             return 1., 0.
@@ -208,13 +447,30 @@ class BilliardsMotion:
         if length > 2:
             self.aim = (dx / length, dy / length)
 
-    def shoot(self, power, now=None):
+    def shoot(self, power, now=None, spin=None):
         """Strike the white ball. ``now`` is the frame clock; the first shot starts the round timer."""
         if self.state != 'ready':
             return False
+        sx, sy = clamp_spin(*spin) if spin is not None else self.spin
+        power_norm = max(0.0, min(1.0, power))
+        self.shot_was_break = self.break_shot
+        self.shot_first_hit = None
+        self.shot_pocketed = []
+        self.shot_alive_before = self.alive_ball_numbers()
+        self._ai_plan = None
+        self._ai_aim_start = None
         self.state = 'stroke'
         self.stroke = 0.
         self.power = self._shot_speed(power)
+        self.cue_spin_x = sx * (0.35 + 0.65 * power_norm)
+        self.cue_spin_y = sy * (0.35 + 0.65 * power_norm)
+        self.cue_strike_dir = self.aim
+        self.cue_follow_vx = 0.0
+        self.cue_follow_vy = 0.0
+        self.cue_follow_timer = 0.0
+        self.cue_spin_hit_applied = False
+        # Auto-reset cue hit-point to center after each strike so next shot starts neutral.
+        self.spin = (0.0, 0.0)
         self.break_shot = False
         self.shots += 1
         if self.first_shot_at is None:
@@ -266,24 +522,47 @@ class BilliardsMotion:
         vx, vy = velocity
         outgoing = []
         circles = []
+        sx, sy = self.spin
         if kind == 'rail':
             hit_x, hit_y = contact
-            rebound = (-vx * RAIL_REBOUND if hit_x else vx, -vy * RAIL_REBOUND if hit_y else vy)
-            outgoing.append(('white', hit, rebound, radius, targets))
+            rvx = -vx * RAIL_REBOUND if hit_x else vx
+            rvy = -vy * RAIL_REBOUND if hit_y else vy
+            if abs(sx) > 0.04:
+                if hit_x:
+                    nx_r = -1.0 if vx > 0 else 1.0
+                    # Right English tangent t = (ny, -nx) = (0, -nx_r)
+                    rvy += (-nx_r) * sx * abs(vx) * 0.72
+                if hit_y:
+                    ny_r = -1.0 if vy > 0 else 1.0
+                    # Right English tangent t = (ny, -nx) = (ny_r, 0)
+                    rvx += ny_r * sx * abs(vy) * 0.72
+            outgoing.append(('white', hit, (rvx, rvy), radius, targets))
             circles.append(('ghost', hit, radius))
         elif kind == 'ball':
             target = contact
             target_pos = target.x, target.y
             separation = math.dist(hit, target_pos)
+            legal_hit = True
+            if self.is_eight_ball and self.rules is not None:
+                num = self.body_numbers.get(id(target))
+                if num:
+                    legal_hit = self.rules.is_legal_first_hit(
+                        self.rules.current_player, num, self.alive_ball_numbers(), is_break=self.break_shot)
             circles.append(('ghost', hit, radius))
-            circles.append(('target', target_pos, target.radius))
+            circles.append(('target' if legal_hit else 'illegal_target', target_pos, target.radius))
             if separation > 1e-6:
                 nx, ny = (target.x - hit[0]) / separation, (target.y - hit[1]) / separation
                 impulse = (vx * nx + vy * ny) * BALL_IMPULSE
                 pushed = impulse * nx, impulse * ny
                 other_targets = [body for body in targets if body is not target]
-                outgoing.append(('white', hit, (vx - pushed[0], vy - pushed[1]), radius, other_targets))
-                outgoing.append(('target', target_pos, pushed, target.radius, other_targets))
+                wvx, wvy = vx - pushed[0], vy - pushed[1]
+                if abs(sy) > 0.04:
+                    factor = 0.58 if sy > 0 else 0.72
+                    boost = sy * abs(impulse) * factor
+                    wvx += dx * boost
+                    wvy += dy * boost
+                outgoing.append(('white', hit, (wvx, wvy), radius, other_targets))
+                outgoing.append(('target' if legal_hit else 'illegal', target_pos, pushed, target.radius, other_targets))
         for role, start, motion, size, obstacles in outgoing:
             end, _, _, _ = self._guide_leg(start, motion, size, obstacles)
             if math.dist(start, end) >= 2:
@@ -353,14 +632,26 @@ class BilliardsMotion:
         self.clock = now
         if self.state == 'return_white':
             self.ready_for += dt
-            if self.ready_for >= .8:
+            if self.ready_for >= (.45 if self.is_eight_ball else .8):
                 self.state = 'ball_in_hand'
-                self._auto_place()
+                self.ready_for = 0.
+                if not self.is_eight_ball:
+                    self._auto_place()
             return
         if self.state == 'ball_in_hand':
+            if self.is_ai_turn():
+                self.ready_for += dt
+                if self.ready_for >= AI_PLACE_DELAY:
+                    alive = [i for i in range(1, self.active_icon_count + 1) if i not in self.sunk]
+                    legal = self.legal_target_indices()
+                    px, py = choose_ai_ball_in_hand(self, legal, alive)
+                    if not self.place_white(px, py):
+                        self._auto_place()
             return
         if self.state == 'ready':
             self.ready_for += dt
+            if self.is_ai_turn():
+                self._step_ai_turn(now)
             return
         if self.state == 'stroke':
             self.stroke += dt
@@ -392,6 +683,10 @@ class BilliardsMotion:
                     if index == 0:
                         self.white_sunk = True
                     else:
+                        if self.is_eight_ball:
+                            num = self.ball_numbers[index - 1]
+                            if num:
+                                self.shot_pocketed.append(num)
                         self._start_exit(index, body, pocket)
                 else:
                     before_wall = body.x, body.y, body.vx, body.vy
@@ -400,6 +695,14 @@ class BilliardsMotion:
                         motion[id(body)] = before_wall
             active = self.active_bodies()
             self._collisions(active, h, motion)
+            if self.cue_follow_timer > 0 and 0 not in self.sunk:
+                slice_t = min(h, self.cue_follow_timer)
+                frac = slice_t / FOLLOW_DURATION
+                self.white.vx += self.cue_follow_vx * frac
+                self.white.vy += self.cue_follow_vy * frac
+                self.cue_follow_timer = max(0.0, self.cue_follow_timer - slice_t)
+            self.cue_spin_x *= math.exp(-h * 0.55)
+            self.cue_spin_y *= math.exp(-h * 0.75)
             for body in active:
                 self._walls(body)
                 speed = math.hypot(body.vx, body.vy)
@@ -409,13 +712,19 @@ class BilliardsMotion:
                     body.vy *= drag
                 body.impact *= math.exp(-h * 12)
                 body.angle *= math.exp(-h * 4)
-        cleared = self.pocketed_icons == len(self.icons)
-        if cleared or max((math.hypot(body.vx, body.vy) for body in self.active_bodies()), default=0) < self.height * STOP_SPEED:
+        cleared = (not self.is_eight_ball) and (self.pocketed_icons == self.active_icon_count)
+        stopped = (self.cue_follow_timer <= 0
+                   and max((math.hypot(body.vx, body.vy) for body in self.active_bodies()), default=0) < self.height * STOP_SPEED)
+        if cleared or stopped:
             for body in self.bodies:
                 body.vx = body.vy = body.impact = body.angle = 0.
+            self.cue_spin_x = self.cue_spin_y = 0.0
+            self.cue_follow_vx = self.cue_follow_vy = self.cue_follow_timer = 0.0
             self.charge = 0.
             self.ready_for = 0.
-            if cleared:
+            if self.is_eight_ball and self.rules is not None:
+                self._finish_eight_ball_shot(now)
+            elif cleared:
                 self.state = 'finished'
                 self.finished_at = now
             elif self.white_sunk:
@@ -424,6 +733,80 @@ class BilliardsMotion:
                 self.state = 'ready'
                 self.aim = self._aim()
         self.poses = self._poses()
+
+    def _step_ai_turn(self, now):
+        if self._ai_plan is None:
+            alive = [i for i in range(1, self.active_icon_count + 1) if i not in self.sunk]
+            legal = self.legal_target_indices()
+            self._ai_plan = plan_ai_shot(self, legal, alive, is_break=self.break_shot)
+            self._ai_aim_start = self.aim
+        target_aim, target_power = self._ai_plan
+        t = self.ready_for
+        if t < AI_AIM_SECONDS:
+            frac = min(1., t / max(.01, AI_AIM_SECONDS))
+            ease = frac * frac * (3 - 2 * frac)
+            a0 = math.atan2(self._ai_aim_start[1], self._ai_aim_start[0])
+            a1 = math.atan2(target_aim[1], target_aim[0])
+            delta = (a1 - a0 + math.pi) % math.tau - math.pi
+            angle = a0 + delta * ease
+            self.aim = (math.cos(angle), math.sin(angle))
+            self.charge = 0.
+        elif t < AI_AIM_SECONDS + AI_CHARGE_SECONDS:
+            self.aim = target_aim
+            frac = min(1., (t - AI_AIM_SECONDS) / max(.01, AI_CHARGE_SECONDS))
+            self.charge = target_power * frac
+        else:
+            self.aim = target_aim
+            self.charge = target_power
+            self.shoot(target_power, now)
+
+    def _spot_eight_ball(self):
+        """Return the 8-ball to the foot spot (or first clear point along the center line)."""
+        eight_idx = next((i + 1 for i, n in enumerate(self.ball_numbers) if n == 8), None)
+        if eight_idx is None:
+            return
+        body = self.icons[eight_idx - 1]
+        left, top, right, bottom = self.bounds
+        cy = (top + bottom) / 2
+        start_x = left + self.width * .52
+        step = max(2., body.radius * .5)
+        others = [b for idx, b in enumerate(self.bodies) if idx not in self.sunk and idx != eight_idx]
+        x = start_x
+        while x <= right - body.radius - 2:
+            if all(math.hypot(x - other.x, cy - other.y) >= body.radius + other.radius + 1 for other in others):
+                break
+            x += step
+        body.x = min(right - body.radius - 2, x)
+        body.y = cy
+        body.vx = body.vy = body.impact = body.angle = 0.
+        self.sunk.discard(eight_idx)
+        self.exits.pop(eight_idx, None)
+
+    def _finish_eight_ball_shot(self, now):
+        outcome = self.rules.evaluate_shot(
+            was_break=self.shot_was_break,
+            first_hit=self.shot_first_hit,
+            pocketed=list(self.shot_pocketed),
+            scratch=self.white_sunk,
+            alive_before=self.shot_alive_before,
+            alive_after=self.alive_ball_numbers(),
+        )
+        if outcome.spot_eight:
+            self._spot_eight_ball()
+        if outcome.winner is not None:
+            self.state = 'finished'
+            self.finished_at = now
+        elif outcome.ball_in_hand:
+            # Foul gives the incoming player ball-in-hand anywhere on the table.
+            was_scratched = self.white_sunk
+            self.white_sunk = True
+            self.sunk.add(0)
+            self.state = 'return_white' if was_scratched else 'ball_in_hand'
+        else:
+            self.state = 'ready'
+            self.aim = self._aim()
+        if self.snapshot_sink is not None:
+            self.snapshot_sink(self.snapshot())
 
     def _in_pocket(self, body):
         capture = self.pocket_radius + body.radius * .55
@@ -454,9 +837,7 @@ class BilliardsMotion:
         spin = (260 if tx < (left + right) / 2 else -260) * progress ** 2
         return x + (tx - x) * travel, y + (ty - y) * travel, fade, scale, spin
 
-    def place_white(self, x, y):
-        if self.state != 'ball_in_hand':
-            return False
+    def can_place_white(self, x, y):
         left, top, right, bottom = self.bounds
         r = self.white.radius
         if not (left + r <= x <= right - r and top + r <= y <= bottom - r):
@@ -465,6 +846,13 @@ class BilliardsMotion:
             return False
         if any(math.hypot(x - body.x, y - body.y) < r + body.radius + 2 for body in self.active_bodies()):
             return False
+        return True
+
+    def place_white(self, x, y):
+        if self.state != 'ball_in_hand':
+            return False
+        if not self.can_place_white(x, y):
+            return False
         self.white.x = x
         self.white.y = y
         self.sunk.discard(0)
@@ -472,6 +860,8 @@ class BilliardsMotion:
         self.state = 'ready'
         self.ready_for = 0.
         self.aim = self._aim()
+        if self.snapshot_sink is not None:
+            self.snapshot_sink(self.snapshot())
         return True
 
     def _auto_place(self):
@@ -499,6 +889,15 @@ class BilliardsMotion:
                 if (position < low and speed < 0) or (position > high and speed > 0):
                     setattr(body, velocity, -speed * RAIL_REBOUND)
                     body.impact = max(body.impact, min(.23, abs(speed) / self.height * .25))
+                    if body is self.white and abs(self.cue_spin_x) > 0.03:
+                        # Inward rail normal (nx, ny); right-English tangent in screen coords is (ny, -nx).
+                        if axis == 'x':
+                            nx_r = 1.0 if position < low else -1.0
+                            body.vy += (-nx_r) * self.cue_spin_x * abs(speed) * 0.72
+                        else:
+                            ny_r = 1.0 if position < low else -1.0
+                            body.vx += ny_r * self.cue_spin_x * abs(speed) * 0.72
+                        self.cue_spin_x *= 0.45
 
     def _collisions(self, bodies, dt=0., motion=None):
         # Nearby buckets keep the number of tested pairs low on crowded desktops.
@@ -550,21 +949,281 @@ class BilliardsMotion:
         closing = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny
         if closing >= 0:
             return
+        if self.is_eight_ball and self.shot_first_hit is None:
+            if a is self.white:
+                self.shot_first_hit = self.body_numbers.get(id(b))
+            elif b is self.white:
+                self.shot_first_hit = self.body_numbers.get(id(a))
         impulse = -closing * BALL_IMPULSE
+        pre_white_vx, pre_white_vy = self.white.vx, self.white.vy
         a.vx -= nx * impulse
         a.vy -= ny * impulse
         b.vx += nx * impulse
         b.vy += ny * impulse
+        if (a is self.white or b is self.white) and not self.cue_spin_hit_applied:
+            self.cue_spin_hit_applied = True
+            if abs(self.cue_spin_y) > 0.04:
+                pre_speed = math.hypot(pre_white_vx, pre_white_vy)
+                if pre_speed > 1e-6:
+                    ux, uy = pre_white_vx / pre_speed, pre_white_vy / pre_speed
+                else:
+                    ux, uy = self.cue_strike_dir
+                factor = 0.58 if self.cue_spin_y > 0 else 0.72
+                boost = self.cue_spin_y * abs(impulse) * factor
+                self.cue_follow_vx = ux * boost
+                self.cue_follow_vy = uy * boost
+                self.cue_follow_timer = FOLLOW_DURATION
+                self.cue_spin_y *= 0.25
         impact = min(.23, impulse / self.height * .30)
         a.impact = max(a.impact, impact)
         b.impact = max(b.impact, impact)
         a.angle -= ny * impact * 95
         b.angle += ny * impact * 95
 
+    def step_guest_effects(self, dt):
+        """Advance local pocket-sinking effects and smooth short velocity extrapolation on LAN guests."""
+        dt = max(0, min(.05, dt))
+        if self.exits:
+            self.exits = {i: (x, y, tx, ty, age + dt) for i, (x, y, tx, ty, age) in self.exits.items()
+                          if age + dt < EXIT_SECONDS}
+        if self.state == 'rolling' and self._guest_extrap_age < 0.036:
+            step = min(dt, 0.036 - self._guest_extrap_age)
+            self._guest_extrap_age += step
+            left, top, right, bottom = self.bounds
+            for index, body in enumerate(self.bodies):
+                if index in self.sunk:
+                    continue
+                if body.vx or body.vy:
+                    body.x = max(left + body.radius, min(right - body.radius, body.x + body.vx * step))
+                    body.y = max(top + body.radius, min(bottom - body.radius, body.y + body.vy * step))
+        self.poses = self._poses()
+
+    def export_lan_state(self) -> dict:
+        """Export resolution-independent normalized table state (including exact radii & velocities)."""
+        left, top, _, _ = self.bounds
+        w = max(1.0, float(self.width))
+        h = max(1.0, float(self.height))
+        balls = []
+        for idx in range(self.active_icon_count):
+            body = self.icons[idx]
+            num = self.ball_numbers[idx]
+            balls.append([
+                num,
+                round((body.x - left) / w, 5),
+                round((body.y - top) / h, 5),
+                round(body.angle, 1),
+                (idx + 1) in self.sunk,
+                round(body.impact, 3),
+                round(body.vx / w, 4),
+                round(body.vy / h, 4),
+            ])
+        rules = self.rules
+        return {
+            'type': 'state',
+            'serial': self.round_serial,
+            'state': self.state,
+            'break_shot': self.break_shot,
+            'shots': self.shots,
+            'play_ms': self.play_ms,
+            'current_player': rules.current_player if rules else 0,
+            'groups': list(rules.groups) if rules else [None, None],
+            'winner': rules.winner if rules else None,
+            'win_reason': rules.win_reason if rules else '',
+            'notice': rules.notice if rules else '',
+            'foul': rules.foul if rules else False,
+            'guide_allowed': self.guide_allowed,
+            'match_started': self.lan_match_started,
+            'names': list(rules.player_names) if rules else ['房主', '客队'],
+            'geom': {
+                'r': round(self.radius / h, 6),
+                'wr': round(self.white_radius / h, 6),
+                'pr': round(self.pocket_radius / h, 6),
+            },
+            'white': {
+                'x': round((self.white.x - left) / w, 5),
+                'y': round((self.white.y - top) / h, 5),
+                'vx': round(self.white.vx / w, 4),
+                'vy': round(self.white.vy / h, 4),
+                'sunk': self.white_sunk,
+                'aim': [round(self.aim[0], 5), round(self.aim[1], 5)],
+                'charge': round(self.charge, 4),
+                'spin': [round(self.spin[0], 3), round(self.spin[1], 3)],
+            },
+            'balls': balls,
+        }
+
+    def apply_lan_state(self, msg: dict) -> bool:
+        """Apply a Host state frame onto a LAN Guest table. Returns True if sprites/geometry changed."""
+        if not self.is_eight_ball or self.rules is None:
+            return False
+        left, top, _, _ = self.bounds
+        w = float(self.width)
+        h = float(self.height)
+        self._guest_extrap_age = 0.0
+
+        rack_changed = False
+        geom = msg.get('geom')
+        if isinstance(geom, dict):
+            # Mirror Host's exact normalized radii so Guest's aim guide matches Host's physics 1:1!
+            new_r = float(geom.get('r', self.radius / h)) * h
+            new_wr = float(geom.get('wr', self.white_radius / h)) * h
+            new_pr = float(geom.get('pr', self.pocket_radius / h)) * h
+            if abs(new_r - self.radius) > 0.35 or abs(new_wr - self.white_radius) > 0.35:
+                self.radius = new_r
+                self.white_radius = new_wr
+                self.white.radius = new_wr
+                for icon_body in self.icons:
+                    icon_body.radius = new_r
+                rack_changed = True
+            if abs(new_pr - self.pocket_radius) > 0.35:
+                self.pocket_radius = new_pr
+
+        balls = msg.get('balls') or []
+        new_serial = int(msg.get('serial', self.round_serial))
+        if new_serial != self.round_serial:
+            self.round_serial = new_serial
+            self.exits.clear()
+            rack_changed = True
+
+        for idx, entry in enumerate(balls):
+            if idx >= self.active_icon_count or len(entry) < 6:
+                continue
+            num, nx, ny, angle, is_sunk, impact = entry[:6]
+            num = int(num)
+            if self.ball_numbers[idx] != num:
+                self.ball_numbers[idx] = num
+                self.body_numbers[id(self.icons[idx])] = num
+                rack_changed = True
+            body = self.icons[idx]
+            was_sunk = (idx + 1) in self.sunk
+            body.x = left + float(nx) * w
+            body.y = top + float(ny) * h
+            body.angle = float(angle)
+            body.impact = float(impact)
+            if len(entry) >= 8:
+                body.vx = float(entry[6]) * w
+                body.vy = float(entry[7]) * h
+            else:
+                body.vx = body.vy = 0.0
+            if is_sunk:
+                self.sunk.add(idx + 1)
+                if not was_sunk and not rack_changed:
+                    pocket = min(self.pockets, key=lambda p: (body.x - p[0]) ** 2 + (body.y - p[1]) ** 2)
+                    self._start_exit(idx + 1, body, pocket)
+            else:
+                self.sunk.discard(idx + 1)
+                self.exits.pop(idx + 1, None)
+
+        prev_state = self.state
+        prev_player = self.rules.current_player
+        self.state = str(msg.get('state', self.state))
+        self.break_shot = bool(msg.get('break_shot', self.break_shot))
+        self.shots = int(msg.get('shots', self.shots))
+        self.guide_allowed = bool(msg.get('guide_allowed', self.guide_allowed))
+        if 'match_started' in msg:
+            self.lan_match_started = bool(msg['match_started'])
+        self.rules.current_player = int(msg.get('current_player', 0))
+        groups = msg.get('groups')
+        if isinstance(groups, list) and len(groups) == 2:
+            self.rules.groups = [groups[0], groups[1]]
+        self.rules.winner = msg.get('winner')
+        self.rules.win_reason = str(msg.get('win_reason', ''))
+        self.rules.notice = str(msg.get('notice', ''))
+        self.rules.foul = bool(msg.get('foul', False))
+        names = msg.get('names')
+        if isinstance(names, list) and len(names) >= 2:
+            self.rules.set_player_names(names[0], names[1])
+            self.custom_player_names = list(self.rules.player_names)
+
+        white_info = msg.get('white') or {}
+        self.white.x = left + float(white_info.get('x', 0.2)) * w
+        self.white.y = top + float(white_info.get('y', 0.5)) * h
+        self.white.vx = float(white_info.get('vx', 0.0)) * w
+        self.white.vy = float(white_info.get('vy', 0.0)) * h
+        self.white_sunk = bool(white_info.get('sunk', False))
+        if self.white_sunk:
+            self.sunk.add(0)
+        else:
+            self.sunk.discard(0)
+
+        # Avoid overwriting Guest's own live aim/charge/spin while Guest is actively aiming.
+        guest_aiming_now = (
+            self.lan_role == 'guest'
+            and self.lan_match_started
+            and self.lan_local_player is not None
+            and self.rules.current_player == self.lan_local_player
+            and self.state == 'ready'
+            and prev_state == 'ready'
+            and prev_player == self.lan_local_player
+            and not rack_changed
+        )
+        if not guest_aiming_now:
+            aim = white_info.get('aim')
+            if isinstance(aim, list) and len(aim) == 2:
+                length = math.hypot(float(aim[0]), float(aim[1]))
+                if length > 1e-6:
+                    self.aim = (float(aim[0]) / length, float(aim[1]) / length)
+            self.charge = float(white_info.get('charge', 0.0))
+            spin = white_info.get('spin')
+            if isinstance(spin, list) and len(spin) == 2:
+                self.spin = clamp_spin(float(spin[0]), float(spin[1]))
+
+        self.poses = self._poses()
+        # Only push Tk UI snapshot when state/turn/count/notice changes (avoid flooding Tk at 60Hz!).
+        if self.snapshot_sink is not None:
+            sig = (self.round_serial, self.state, self.rules.current_player,
+                   self.pocketed_icons, self.rules.notice, self.lan_match_started)
+            if sig != getattr(self, '_last_guest_snap_sig', None):
+                self._last_guest_snap_sig = sig
+                self.snapshot_sink(self.snapshot())
+        return rack_changed
+
+    def apply_remote_aim(self, dx: float, dy: float, charge: float, spin=None, *, player_index: int = 1):
+        """Host applies a seated remote player's live aim, charge, and spin preview."""
+        if self.mode != MODE_8BALL_LAN or not self.lan_match_started or self.rules is None:
+            return
+        if self.rules.current_player != player_index or self.state != 'ready':
+            return
+        length = math.hypot(dx, dy)
+        if length > 1e-6:
+            self.aim = (dx / length, dy / length)
+        self.charge = max(0.0, min(1.0, float(charge)))
+        if spin is not None and len(spin) == 2:
+            self.spin = clamp_spin(float(spin[0]), float(spin[1]))
+
+    def apply_remote_shoot(self, dx: float, dy: float, power: float, spin, now: float, *, player_index: int = 1) -> bool:
+        """Host executes a seated remote player's strike command."""
+        if self.mode != MODE_8BALL_LAN or not self.lan_match_started or self.rules is None:
+            return False
+        if self.rules.current_player != player_index or self.state != 'ready':
+            return False
+        length = math.hypot(dx, dy)
+        if length > 1e-6:
+            self.aim = (dx / length, dy / length)
+        spin_pair = (float(spin[0]), float(spin[1])) if (spin is not None and len(spin) == 2) else (0.0, 0.0)
+        return self.shoot(max(MIN_SHOT_CHARGE, min(1.0, float(power))), now, spin=spin_pair)
+
+    def apply_remote_place_white(self, nx: float, ny: float, *, player_index: int = 1) -> bool:
+        """Host executes a seated remote player's normalized free-ball placement."""
+        if self.mode != MODE_8BALL_LAN or not self.lan_match_started or self.rules is None:
+            return False
+        if self.rules.current_player != player_index:
+            return False
+        left, top, right, bottom = self.bounds
+        r = self.white.radius
+        x = max(left + r, min(right - r, left + float(nx) * self.width))
+        y = max(top + r, min(bottom - r, top + float(ny) * self.height))
+        return self.place_white(x, y)
+
     def _poses(self):
         result = []
-        for body, (w, h) in zip(self.icons, self.sizes):
-            ratio = self.tile / max(w, h)
-            result.append((body.x, body.y, max(1, round(w * ratio * (1 + body.impact * .64))),
-                           max(1, round(h * ratio * (1 - body.impact))), body.angle, 0, 0.))
+        for index, (body, (w, h)) in enumerate(zip(self.icons, self.sizes)):
+            if self.is_eight_ball and index < self.active_icon_count:
+                side = self.radius * 2
+                result.append((body.x, body.y, max(1, round(side * (1 + body.impact * .30))),
+                               max(1, round(side * (1 - body.impact * .45))), body.angle, 0, 0.))
+            else:
+                ratio = self.tile / max(w, h)
+                result.append((body.x, body.y, max(1, round(w * ratio * (1 + body.impact * .64))),
+                               max(1, round(h * ratio * (1 - body.impact))), body.angle, 0, 0.))
         return result
