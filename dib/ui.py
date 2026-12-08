@@ -19,8 +19,21 @@ from PIL import Image, ImageTk
 from tkinter import messagebox, ttk
 
 from . import config, diag
-from .autoupdate import LanUpdateServer, check_for_update, download_update_exe, spawn_replace_and_restart
-from .chat_ui import ChatHistoryDialog, StickerPickerDialog, ask_app_settings, ask_boss_hotkey
+from .autoupdate import (
+    RELEASE_NOTES_CURRENT,
+    LanUpdateServer,
+    check_for_update,
+    download_update_exe,
+    spawn_replace_and_restart,
+)
+from .chat_ui import (
+    ChatHistoryDialog,
+    StickerPickerDialog,
+    ask_app_settings,
+    ask_boss_hotkey,
+    show_welcome_guide,
+    show_whats_new,
+)
 from .display import dpi_context
 from .effects import TopmostGiftEffects
 from .eight_ball import MODE_8BALL_AI, MODE_8BALL_LAN, MODE_8BALL_PVP, MODE_CLASSIC, MODE_LABELS, MODES, group_label
@@ -29,6 +42,7 @@ from .hud import Black8GameHud
 from .instance import acquire_instance, claim_instance_mutex, publish_version
 from .lan import LanSession
 from .moyu_game import MoyuDialog
+from .online import OnlineSession
 from .overlay import BilliardsOverlay
 from .panel import (
     ACCENT,
@@ -153,6 +167,8 @@ class DesktopBilliardsApp:
         self.nickname = saved_nick or random_positive_nickname()
         self.avatar = sanitize_avatar(self.settings.get('avatar', DEFAULT_AVATAR))
         self.profile_initialized = bool(self.settings.get('profile_initialized', False))
+        self.intro_shown = bool(self.settings.get('intro_shown', False))
+        self.seen_version = str(self.settings.get('seen_version', '') or '').strip()
         self.boss_key = normalize_boss_key(self.settings.get('boss_key'))
         self.toolbar_mode = 'autohide' if self.settings.get('toolbar_mode') == 'autohide' else 'fixed'
         self.in_game = False
@@ -184,6 +200,7 @@ class DesktopBilliardsApp:
         self.toolbar_leave_since = None
         self.panel = panel = MainPanel(root, config.VERSION, {
             'cycle_mode': self.open_mode_menu,
+            'leave_or_switch': self.leave_or_switch_mode,
             'open_moyu': self.open_moyu,
             'open_settings': self.open_settings,
             'config_boss_key': self.open_settings,
@@ -209,7 +226,6 @@ class DesktopBilliardsApp:
         self.remaining_title, self.remaining_value = panel.remaining_title, panel.remaining_value
         self.refresh_buttons()
         root.protocol('WM_DELETE_WINDOW', self.close)
-        root.bind('<Escape>', lambda event: self.close())
         self.place_window()
         self.hotkeys = Hotkeys(self.boss_key['vk'], self.boss_key['mods'])
         self._startup_flow_started = False
@@ -270,11 +286,12 @@ class DesktopBilliardsApp:
         self.startup_flow()
 
     def startup_flow(self):
-        """Show first-time profile setup if needed, then enter lightweight desktop standby mode."""
+        """Show first-time profile setup & welcome guide (or post-update changelog), then enter standby."""
         if self.closing:
             return
         self.root.withdraw()
-        if not self.profile_initialized:
+        was_first_run = not self.profile_initialized
+        if was_first_run:
             chosen = ask_profile(
                 self.root,
                 self.nickname,
@@ -292,6 +309,24 @@ class DesktopBilliardsApp:
                 avatar=self.avatar,
                 profile_initialized=True,
             )
+            show_welcome_guide(self.root, config.VERSION)
+            if self.closing:
+                return
+            self.intro_shown = True
+            self.seen_version = config.VERSION
+            self.settings.update(intro_shown=True, seen_version=config.VERSION)
+        elif self.seen_version != config.VERSION:
+            show_whats_new(
+                self.root,
+                config.VERSION,
+                self.seen_version or '旧版本',
+                RELEASE_NOTES_CURRENT,
+            )
+            if self.closing:
+                return
+            self.intro_shown = True
+            self.seen_version = config.VERSION
+            self.settings.update(intro_shown=True, seen_version=config.VERSION)
 
         self.in_game = False
         self._set_standby_labels()
@@ -308,7 +343,7 @@ class DesktopBilliardsApp:
         self.remaining_title.set('昵称')
         self.remaining_value.set(self.nickname)
         self.panel.set_turn_color(ACCENT)
-        self.panel.set_notice('点「▶ 开始游戏」选择人机或局域网黑8，或直接点「🐟摸鱼」玩摸鱼小游戏！')
+        self.panel.set_notice('点「▶ 开始游戏」选择人机、局域网或跨网在线黑8，或直接点「🐟摸鱼」玩摸鱼小游戏！')
 
     def edit_profile(self):
         chosen = ask_profile(
@@ -562,7 +597,8 @@ class DesktopBilliardsApp:
         if self.boss_hidden:
             if self.game_hud is not None:
                 self.game_hud.set_visible(False)
-            hud_wins = set(self.game_hud.managed_windows) if self.game_hud is not None else set()
+            hud = getattr(self, 'game_hud', None)
+            hud_wins = set(hud.managed_windows) if hud is not None else set()
             self._boss_saved_windows = []
             for child in list(self.root.winfo_children()):
                 if isinstance(child, tk.Toplevel) and child not in hud_wins and child is not self.toolbar_eye:
@@ -631,19 +667,23 @@ class DesktopBilliardsApp:
         if self.lan_session is not None and self.mode == MODE_8BALL_LAN:
             roster = self.lan_session.room_snapshot()
             count = len(roster.get('members') or [])
+            room_tag = '在线房' if getattr(self.lan_session, 'is_online', False) else '房间'
             if roster.get('match_started'):
-                self.panel.set_look('mode', f'房间 ({count}人)', 'on')
+                self.panel.set_look('mode', f'{room_tag} ({count}人)', 'on')
             elif self.lan_session.role == 'host':
                 self.panel.set_look('mode', f'选座中 ({count}人)', 'gold')
             elif self.lan_session.connected:
                 self.panel.set_look('mode', f'选座中 ({count}人)', 'on')
             else:
-                self.panel.set_look('mode', '房间已断开', 'off')
+                self.panel.set_look('mode', f'{room_tag}已断开', 'off')
+            self.panel.set_leave_visible(True, '离开房间', 'soft')
         elif not self.in_game:
             self.panel.set_look('mode', '▶ 开始游戏', 'primary')
+            self.panel.set_leave_visible(False)
         else:
             self.panel.set_look('mode', f'模式: {MODE_LABELS[self.mode]}',
                                 'on' if self.mode != MODE_CLASSIC else 'soft')
+            self.panel.set_leave_visible(True, '换模式', 'soft')
         self.refresh_rank_button()
         if self.mode == MODE_8BALL_LAN and not self.lan_guide_allowed:
             self.panel.set_look('guide', '辅助线 房禁', 'off', enabled=False)
@@ -664,8 +704,10 @@ class DesktopBilliardsApp:
         if self.runner and self.runner.shown.is_set():
             self.runner.overlay.request_spin(sx, sy)
 
-    def open_lan(self):
+    def open_lan(self, initial_tab: str = 'lan'):
         if self.lan_dialog is not None and self.lan_dialog.alive():
+            if not self.get_lan_status().get('role'):
+                self.lan_dialog.select_tab(initial_tab)
             self.lan_dialog.top.lift()
             self.lan_dialog.top.focus_set()
             return
@@ -674,6 +716,8 @@ class DesktopBilliardsApp:
             {
                 'host': self.start_lan_host,
                 'join': self.join_lan_room,
+                'host_online': self.start_online_host,
+                'join_online': self.join_online_room,
                 'leave': self.leave_lan,
                 'sit': self.lan_sit,
                 'stand': self.lan_stand,
@@ -689,6 +733,7 @@ class DesktopBilliardsApp:
             self.get_lan_status,
             sticker_store=self.sticker_store,
             get_chat_history=lambda: self.chat_history,
+            initial_tab=initial_tab,
         )
 
     def lan_sit(self, seat_idx):
@@ -715,7 +760,7 @@ class DesktopBilliardsApp:
 
     def get_lan_status(self):
         if self.lan_session is None or self.mode != MODE_8BALL_LAN:
-            return {'role': '', 'connected': False, 'address': '', 'guide_allowed': True, 'roster': {}}
+            return {'role': '', 'connected': False, 'address': '', 'guide_allowed': True, 'is_online': False, 'roster': {}}
         addr = self.lan_session.address_text
         if self.lan_session.role == 'guest' and self.lan_session.peer_address:
             addr = f'{self.lan_session.peer_address[0]}:{self.lan_session.peer_address[1]}'
@@ -724,17 +769,13 @@ class DesktopBilliardsApp:
             'connected': self.lan_session.connected,
             'address': addr,
             'guide_allowed': self.lan_guide_allowed,
+            'is_online': bool(getattr(self.lan_session, 'is_online', False)),
             'roster': self.lan_session.room_snapshot(),
         }
 
-    def start_lan_host(self, room, guide_allowed):
-        session = LanSession('host', room=room, nickname=self.nickname, avatar=self.avatar,
-                             guide_allowed=guide_allowed)
-        try:
-            session.start_host()
-        except OSError as exc:
-            session.close()
-            return False, f'无法开启局域网监听端口：{exc}'
+    def _attach_room_session(self, session, guide_allowed: bool):
+        if self.lan_session is not None and self.lan_session is not session:
+            self.lan_session.close()
         self.lan_session = session
         self.mode = MODE_8BALL_LAN
         self.lan_guide_allowed = bool(guide_allowed)
@@ -748,6 +789,16 @@ class DesktopBilliardsApp:
             self._pending_lan_session = session
         self.refresh_buttons()
         self._sync_hud(self.round_snapshot)
+
+    def start_lan_host(self, room, guide_allowed):
+        session = LanSession('host', room=room, nickname=self.nickname, avatar=self.avatar,
+                             guide_allowed=guide_allowed)
+        try:
+            session.start_host()
+        except OSError as exc:
+            session.close()
+            return False, f'无法开启局域网监听端口：{exc}'
+        self._attach_room_session(session, guide_allowed)
         return True, ''
 
     def join_lan_room(self, host, port):
@@ -757,19 +808,28 @@ class DesktopBilliardsApp:
         except OSError as exc:
             session.close()
             return False, f'无法连接到 {host}:{port}（{exc}）。请确认双方在同一局域网且房主已创建房间，必要时放行 Windows 防火墙。'
-        self.lan_session = session
-        self.mode = MODE_8BALL_LAN
-        self.lan_guide_allowed = session.guide_allowed
-        if self.result_dialog is not None:
-            self.result_dialog.close()
-            self.result_dialog = None
-        if self.runner and self.runner.shown.is_set():
-            self.runner.overlay.request_lan_session(session)
-            self._pending_lan_session = None
-        else:
-            self._pending_lan_session = session
-        self.refresh_buttons()
-        self._sync_hud(self.round_snapshot)
+        self._attach_room_session(session, session.guide_allowed)
+        return True, ''
+
+    def start_online_host(self, room, guide_allowed):
+        session = OnlineSession('host', room=room, nickname=self.nickname, avatar=self.avatar,
+                                guide_allowed=guide_allowed)
+        try:
+            session.start_host()
+        except (OSError, ValueError, RuntimeError) as exc:
+            session.close()
+            return False, f'无法连接在线联机节点：{exc}\n请检查网络连接后重试。'
+        self._attach_room_session(session, guide_allowed)
+        return True, ''
+
+    def join_online_room(self, room_code):
+        session = OnlineSession('guest', nickname=self.nickname, avatar=self.avatar)
+        try:
+            session.connect_guest(room_code)
+        except (OSError, ValueError, RuntimeError) as exc:
+            session.close()
+            return False, str(exc)
+        self._attach_room_session(session, session.guide_allowed)
         return True, ''
 
     def leave_lan(self):
@@ -780,13 +840,27 @@ class DesktopBilliardsApp:
         saved = self.settings.get('mode', MODE_8BALL_AI)
         self.mode = saved if saved in MODES else MODE_8BALL_AI
         self.lan_guide_allowed = True
-        if self.runner and self.runner.shown.is_set():
-            self.runner.overlay.request_lan_session(None)
-        self.refresh_buttons()
-        self._sync_hud(self.round_snapshot)
+        if self.in_game or self.runner is not None:
+            self.stop_game_to_standby()
+        else:
+            self.refresh_buttons()
+            self._sync_hud(self.round_snapshot)
 
-    def open_mode_menu(self):
-        if self.mode == MODE_8BALL_LAN and self.lan_session is not None:
+    def leave_room_to_scan(self):
+        """Leave the current LAN or Online room (mid-match or round-end) and return to the room browser."""
+        was_online = bool(getattr(self.lan_session, 'is_online', False))
+        self.leave_lan()
+        self.open_lan(initial_tab='online' if was_online else 'lan')
+
+    def leave_or_switch_mode(self):
+        """Toolbar shortcut: leave room back to browser when in a room, or open mode switcher otherwise."""
+        if self.lan_session is not None:
+            self.leave_room_to_scan()
+        else:
+            self.open_mode_menu(force_picker=True)
+
+    def open_mode_menu(self, *, force_picker: bool = False):
+        if not force_picker and self.mode == MODE_8BALL_LAN and self.lan_session is not None:
             self.open_lan()
             return
         choice = ask_startup_mode(
@@ -802,9 +876,18 @@ class DesktopBilliardsApp:
         if choice == 'standby':
             self.stop_game_to_standby()
             return
-        if choice == 'lan':
-            self.open_lan()
+        if choice in ('lan', 'online'):
+            if self.lan_session is not None:
+                self.leave_lan()
+            self.open_lan(initial_tab=choice)
             return
+        if self.lan_session is not None:
+            self._pending_lan_session = None
+            self.lan_session.close()
+            self.lan_session = None
+            self.lan_guide_allowed = True
+            if self.runner and self.runner.shown.is_set():
+                self.runner.overlay.request_lan_session(None)
         target = {'ai': MODE_8BALL_AI, 'pvp': MODE_8BALL_PVP, 'classic': MODE_CLASSIC}.get(choice, MODE_8BALL_AI)
         self.mode = target
         self.settings.update(mode=self.mode)
@@ -1294,6 +1377,15 @@ class DesktopBilliardsApp:
             if action == 'again':
                 self.play_again()
                 return False
+            if action == 'leave_room':
+                self.leave_room_to_scan()
+                return False
+            if action == 'change_mode':
+                self.open_mode_menu(force_picker=True)
+                return False
+            if action == 'standby':
+                self.stop_game_to_standby()
+                return False
             if action == 'quit':
                 self.close()
                 return self.closing
@@ -1587,7 +1679,7 @@ class DesktopBilliardsApp:
         """Manage top-edge auto-hide (when configured) or stealth-mode eye hiding."""
         if self.felt_enabled:
             self.show_toolbar()
-            if self.in_game and self.toolbar_mode == 'autohide':
+            if getattr(self, 'in_game', False) and getattr(self, 'toolbar_mode', 'fixed') == 'autohide':
                 self._update_autohide_toolbar()
             return
         if not self.stealth_announced:
@@ -1599,7 +1691,8 @@ class DesktopBilliardsApp:
                                 'Ctrl+Alt+X：退出游戏',  parent=self.root)
             self.toolbar_leave_since = time.monotonic()
         # Keep dialogs and toolbar button interactions accessible.
-        hud_wins = set(self.game_hud.managed_windows) if self.game_hud is not None else set()
+        hud = getattr(self, 'game_hud', None)
+        hud_wins = set(hud.managed_windows) if hud is not None else set()
         if self.root.grab_current() is not None or any(
                 isinstance(child, tk.Toplevel) and child is not self.toolbar_eye
                 and child not in hud_wins and child.winfo_viewable()
@@ -1648,7 +1741,8 @@ class DesktopBilliardsApp:
         shown_y = float(top)
         hidden_y = float(top - h + 4)
 
-        hud_wins = set(self.game_hud.managed_windows) if self.game_hud is not None else set()
+        hud = getattr(self, 'game_hud', None)
+        hud_wins = set(hud.managed_windows) if hud is not None else set()
         modal_open = self.root.grab_current() is not None or any(
             isinstance(child, tk.Toplevel) and child is not self.toolbar_eye
             and child not in hud_wins and child.winfo_viewable()

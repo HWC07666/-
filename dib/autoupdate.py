@@ -37,9 +37,10 @@ GITHUB_MIRROR_PREFIXES = (
 )
 
 RELEASE_NOTES_CURRENT = (
-    '- 修复自动更新覆盖原文件后因 PyInstaller 环境变量继承导致未自动重新启动的问题，现在原地覆盖后立刻自动打开新版\n'
-    '- 更新窗口新增显示当前原地覆盖的文件路径，更新位置一目了然\n'
-    '- 首次打开改为随机生成正能量昵称（不再读取电脑系统用户名），并支持点击「🎲 换一个」随机切换'
+    '- 新增跨网络「在线联机黑8」：不同 Wi-Fi / 不同网络也可通过 6 位数字房间号开黑，支持选座、多人观战、表情包聊天与送花/砸蛋\n'
+    '- 新增随时「离开房间 / 更换模式」：对局中途或一局结束后均可一键离开房间返回扫描大厅，或更换模式/返回待机，不再误退出整个软件\n'
+    '- 新增首次打开玩法与功能介绍弹窗，以及后续版本更新时的更新内容弹窗提醒\n'
+    '- 优化在线更新源顺序，优先直连无缓存镜像源，新版本发布后立即可检测到更新'
 )
 
 
@@ -407,24 +408,27 @@ def expand_feed_urls(primary_url: str) -> list[tuple[str, str, bool]]:
             seen.add(u)
             entries.append((u, label, is_api))
 
-    if url:
-        add(url, '在线更新源', is_api=('/releases/latest' in url and 'api.github.com' in url))
-
     # Automatically expand GitHub-hosted default repository feeds with multi-CDN & mirror fallbacks
     owner = getattr(config, 'GITHUB_OWNER', '').strip()
     repo = getattr(config, 'GITHUB_REPO', '').strip()
     is_default_repo = bool(owner and repo and (not url or f'{owner}/{repo}' in url))
     if is_default_repo:
         raw_url = f'https://raw.githubusercontent.com/{owner}/{repo}/main/update.json'
-        add(f'https://cdn.jsdelivr.net/gh/{owner}/{repo}@main/update.json', '在线加速源 (jsDelivr)')
-        add(f'https://fastly.jsdelivr.net/gh/{owner}/{repo}@main/update.json', '在线加速源 (Fastly)')
+        # Prefer low-latency uncached mirrors first so newly published releases appear immediately.
         for prefix in GITHUB_MIRROR_PREFIXES:
             add(prefix + raw_url, '在线加速镜像')
         add(raw_url, 'GitHub Raw')
+        add(f'https://cdn.jsdelivr.net/gh/{owner}/{repo}@main/update.json', '在线加速源 (jsDelivr)')
+        add(f'https://fastly.jsdelivr.net/gh/{owner}/{repo}@main/update.json', '在线加速源 (Fastly)')
         add(f'https://api.github.com/repos/{owner}/{repo}/releases/latest', 'GitHub Releases', is_api=True)
-    elif url.startswith('https://raw.githubusercontent.com/') or url.startswith('https://github.com/'):
-        for prefix in GITHUB_MIRROR_PREFIXES:
-            add(prefix + url, '在线加速镜像')
+        if url:
+            add(url, '在线更新源', is_api=('/releases/latest' in url and 'api.github.com' in url))
+    else:
+        if url:
+            add(url, '在线更新源', is_api=('/releases/latest' in url and 'api.github.com' in url))
+        if url.startswith('https://raw.githubusercontent.com/') or url.startswith('https://github.com/'):
+            for prefix in GITHUB_MIRROR_PREFIXES:
+                add(prefix + url, '在线加速镜像')
 
     return entries
 

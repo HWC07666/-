@@ -7,7 +7,7 @@ import math
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from .eight_ball import ball_color, ball_group
+from .eight_ball import MODE_8BALL_LAN, MODE_CLASSIC, ball_color, ball_group
 
 
 def _credit_font(size):
@@ -29,14 +29,25 @@ def _bold_number_font(size):
 def round_actions_layout(table):
     """Button drawing and hit testing share the same desktop-client rectangles."""
     size = max(12, min(22, round(table.height / 40)))
-    width, height, gap = size * 8, size * 3, size
+    mode = getattr(table, 'mode', MODE_CLASSIC)
+    if mode == MODE_8BALL_LAN:
+        specs = (('again', '再来一局'), ('leave_room', '离开房间'), ('change_mode', '更换模式'))
+    elif mode != MODE_CLASSIC:
+        specs = (('again', '再来一局'), ('change_mode', '更换模式'), ('standby', '返回待机'))
+    else:
+        specs = (('again', '再来一局'), ('quit', '退出游戏'))
+    count = len(specs)
+    width = size * (7 if count >= 3 else 8)
+    height, gap = size * 3, size
+    total_w = width * count + gap * (count - 1)
     left, top, right, bottom = table.bounds
-    x = round((left + right - width * 2 - gap) / 2)
+    x = round((left + right - total_w) / 2)
     y = round((top + bottom - height) / 2)
-    return size, (
-        ('again', '再来一局', (x, y, x + width, y + height)),
-        ('quit', '退出游戏', (x + width + gap, y, x + width * 2 + gap, y + height)),
+    rows = tuple(
+        (action, label, (x + i * (width + gap), y, x + i * (width + gap) + width, y + height))
+        for i, (action, label) in enumerate(specs)
     )
+    return size, rows
 
 
 def round_actions_art(table, hovered=None, pressed=None, headline=''):

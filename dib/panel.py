@@ -286,6 +286,9 @@ class MainPanel:
         self.spin_pad.pack(side='left', padx=(0, 8))
         self.pills['quit'] = Pill(stats, '退出', callbacks['quit'], 'soft', padx=7, pady=2, font_size=8)
         self.pills['quit'].pack(side='right')
+        self.pills['leave'] = Pill(stats, '离开房间', callbacks.get('leave_or_switch'), 'soft', padx=7, pady=2, font_size=8)
+        self.pills['leave'].pack(side='right', padx=(0, 5))
+        self.pills['leave'].pack_forget()
         self.pills['restart'] = Pill(stats, '重开', callbacks['restart'], 'primary', bold=True, padx=7, pady=2, font_size=8)
         self.pills['restart'].pack(side='right', padx=(0, 5))
         self.notice_label = tk.Label(self.shell, textvariable=self.notice_text, font=(FONT, 8),
@@ -294,6 +297,17 @@ class MainPanel:
         self.notice_label.grid_remove()
         self._draggable(self.notice_label)
         root.update_idletasks()
+
+    def set_leave_visible(self, visible: bool, text: str = '离开房间', kind: str = 'soft'):
+        pill = self.pills.get('leave')
+        if pill is None or not pill.winfo_exists():
+            return
+        pill.set(text=text, kind=kind, enabled=True)
+        if visible:
+            if not pill.winfo_ismapped():
+                pill.pack(side='right', padx=(0, 5), before=self.pills['restart'])
+        else:
+            pill.pack_forget()
 
     def set_danmaku_visible(self, visible: bool):
         # Chat / danmaku input now lives in the dedicated bottom GameHud bar.
@@ -602,13 +616,14 @@ def show_update_dialog(root, current, info, entries, on_download):
 class LanDialog:
     """LAN multiplayer hub: browse/create rooms, choose player seats vs spectate, and send danmaku."""
 
-    def __init__(self, root, callbacks, get_status, *, sticker_store=None, get_chat_history=None):
+    def __init__(self, root, callbacks, get_status, *, sticker_store=None, get_chat_history=None, initial_tab: str = 'lan'):
         self.root = root
         self.callbacks = callbacks
         self.get_status = get_status
         self.sticker_store = sticker_store
         self.get_chat_history = get_chat_history
         self.lobby_chat_view = None
+        self.browser_tab = 'online' if initial_tab == 'online' else 'lan'
         self.scanner = LanScanner()
         self.scanner.start()
         self.discovered = []
@@ -616,7 +631,7 @@ class LanDialog:
         self.last_match_started = False
         self.active_view = None
         self.top = tk.Toplevel(root)
-        self.top.title('局域网黑8房间')
+        self.top.title('黑8联机大厅（局域网 & 在线跨网）')
         self.top.configure(bg=BG)
         if root.state() != 'withdrawn':
             self.top.transient(root)
@@ -628,7 +643,8 @@ class LanDialog:
         self._build()
         self.top.protocol('WM_DELETE_WINDOW', self.close)
         self.top.bind('<Escape>', lambda event: self.close())
-        if not self.get_status().get('role'):
+        self.select_tab(self.browser_tab)
+        if not self.get_status().get('role') and self.browser_tab == 'lan':
             self._on_scan()
         self._refresh()
         self._center()
@@ -639,7 +655,7 @@ class LanDialog:
 
         header = tk.Frame(shell, bg=BG)
         header.pack(fill='x', pady=(0, 10))
-        tk.Label(header, text='局域网黑8联机', font=(FONT, 12, 'bold'), fg=TEXT, bg=BG).pack(side='left')
+        tk.Label(header, text='黑8联机大厅', font=(FONT, 12, 'bold'), fg=TEXT, bg=BG).pack(side='left')
         real_ips = [a.ip for a in physical_lan_adapters()[:2]]
         ip_display = ' / '.join(real_ips) if real_ips else local_lan_ip()
         self.ip_text = tk.StringVar(self.top, value=f'本机局域网 IP: {ip_display}')
@@ -650,12 +666,24 @@ class LanDialog:
                                      fg=ACCENT, bg=CARD, padx=10, pady=8, anchor='w', justify='left')
         self.status_label.pack(fill='x', pady=(0, 10))
 
-        # --- View A: Create / Join (not in a room yet) ---
+        # --- View A: Create / Join (LAN tab + Cross-Network Online tab) ---
         self.browser_view = tk.Frame(shell, bg=BG)
 
-        host_card = tk.Frame(self.browser_view, bg=CARD, padx=12, pady=10, highlightthickness=1, highlightbackground='#263d36')
+        tab_bar = tk.Frame(self.browser_view, bg=BG)
+        tab_bar.pack(fill='x', pady=(0, 10))
+        self.tab_lan_btn = Pill(tab_bar, '📡 局域网房间（同 Wi-Fi）', lambda: self.select_tab('lan'),
+                                'primary', bold=True, padx=14, pady=6, font_size=9)
+        self.tab_lan_btn.pack(side='left', padx=(0, 6))
+        self.tab_online_btn = Pill(tab_bar, '🌍 在线房间（跨网络 6 位房号）', lambda: self.select_tab('online'),
+                                   'soft', bold=True, padx=14, pady=6, font_size=9)
+        self.tab_online_btn.pack(side='left')
+
+        # --- Tab A1: LAN Body ---
+        self.lan_tab_body = tk.Frame(self.browser_view, bg=BG)
+
+        host_card = tk.Frame(self.lan_tab_body, bg=CARD, padx=12, pady=10, highlightthickness=1, highlightbackground='#263d36')
         host_card.pack(fill='x', pady=(0, 10))
-        tk.Label(host_card, text='创建房间（房主）', font=(FONT, 10, 'bold'), fg=TEXT, bg=CARD).pack(anchor='w', pady=(0, 6))
+        tk.Label(host_card, text='创建局域网房间（房主）', font=(FONT, 10, 'bold'), fg=TEXT, bg=CARD).pack(anchor='w', pady=(0, 6))
 
         row1 = tk.Frame(host_card, bg=CARD)
         row1.pack(fill='x', pady=(0, 6))
@@ -678,7 +706,7 @@ class LanDialog:
         row3.pack(fill='x', pady=(8, 0))
         Pill(row3, '创建局域网房间', self._on_host, 'primary', bold=True, padx=14, pady=6).pack(side='left')
 
-        join_card = tk.Frame(self.browser_view, bg=CARD, padx=12, pady=10, highlightthickness=1, highlightbackground='#263d36')
+        join_card = tk.Frame(self.lan_tab_body, bg=CARD, padx=12, pady=10, highlightthickness=1, highlightbackground='#263d36')
         join_card.pack(fill='x', pady=(0, 10))
         join_hdr = tk.Frame(join_card, bg=CARD)
         join_hdr.pack(fill='x', pady=(0, 6))
@@ -708,6 +736,47 @@ class LanDialog:
         ip_entry.bind('<Return>', lambda event: self._on_join_manual())
         Pill(manual, '加入所选', self._on_join_selected, 'primary', bold=True, padx=10, pady=5).pack(side='left', padx=(8, 0))
         Pill(manual, '手动连接', self._on_join_manual, 'soft', padx=10, pady=5).pack(side='left', padx=(6, 0))
+
+        # --- Tab A2: Cross-Network Online Body ---
+        self.online_tab_body = tk.Frame(self.browser_view, bg=BG)
+
+        ohost_card = tk.Frame(self.online_tab_body, bg=CARD, padx=12, pady=12, highlightthickness=1, highlightbackground='#263d36')
+        ohost_card.pack(fill='x', pady=(0, 10))
+        tk.Label(ohost_card, text='创建在线黑8房间（不限网络，把 6 位房间号发给好友即可一起打）',
+                 font=(FONT, 10, 'bold'), fg=TEXT, bg=CARD).pack(anchor='w', pady=(0, 8))
+        orow1 = tk.Frame(ohost_card, bg=CARD)
+        orow1.pack(fill='x', pady=(0, 6))
+        tk.Label(orow1, text='房间名称', font=(FONT, 9), fg=MUTED, bg=CARD).pack(side='left', padx=(0, 8))
+        tk.Entry(orow1, textvariable=self.room_var, font=(FONT, 9), bg=BG, fg=TEXT, insertbackground=TEXT,
+                 relief='flat', bd=4, width=26).pack(side='left', fill='x', expand=True)
+        orow2 = tk.Frame(ohost_card, bg=CARD)
+        orow2.pack(fill='x', pady=(0, 8))
+        tk.Checkbutton(
+            orow2, text='允许双方开启辅助线（取消勾选则为无辅助竞技局）',
+            variable=self.guide_allowed_var,
+            font=(FONT, 9), fg=TEXT, bg=CARD, selectcolor=BG,
+            activebackground=CARD, activeforeground=TEXT, cursor='hand2',
+        ).pack(side='left')
+        self.online_host_btn = Pill(ohost_card, '🌍 创建在线房间（生成 6 位房间号）', self._on_host_online,
+                                    'primary', bold=True, padx=14, pady=7, font_size=9)
+        self.online_host_btn.pack(anchor='w')
+
+        ojoin_card = tk.Frame(self.online_tab_body, bg=CARD, padx=12, pady=12, highlightthickness=1, highlightbackground='#263d36')
+        ojoin_card.pack(fill='x', pady=(0, 10))
+        tk.Label(ojoin_card, text='输入 6 位房间号加入好友的在线房间（支持选座、观战与表情包聊天）',
+                 font=(FONT, 10, 'bold'), fg=TEXT, bg=CARD).pack(anchor='w', pady=(0, 8))
+        ojrow = tk.Frame(ojoin_card, bg=CARD)
+        ojrow.pack(fill='x', pady=(0, 8))
+        tk.Label(ojrow, text='房间号', font=(FONT, 9), fg=MUTED, bg=CARD).pack(side='left', padx=(0, 8))
+        self.room_code_var = tk.StringVar(self.top, value='')
+        code_entry = tk.Entry(ojrow, textvariable=self.room_code_var, font=(NUMBERS, 13, 'bold'),
+                              bg=BG, fg=GOLD, insertbackground=GOLD, relief='flat', bd=5, width=14)
+        code_entry.pack(side='left')
+        code_entry.bind('<Return>', lambda e: self._on_join_online())
+        self.online_join_btn = Pill(ojrow, '加入在线房间', self._on_join_online, 'primary', bold=True, padx=14, pady=6, font_size=9)
+        self.online_join_btn.pack(side='left', padx=(10, 0))
+        tk.Label(ojoin_card, text='国内公网加速节点自动优选（免梯子，不同 Wi-Fi / 手机热点均可畅玩黑8）',
+                 font=(FONT, 8), fg=MUTED, bg=CARD, anchor='w').pack(fill='x')
 
         # --- View B: Room Lobby (Seat selection, Spectator list, Start match, Danmaku) ---
         self.lobby_view = tk.Frame(shell, bg=BG)
@@ -806,9 +875,26 @@ class LanDialog:
         # --- Footer ---
         footer = tk.Frame(shell, bg=BG)
         footer.pack(fill='x', pady=(2, 0))
-        self.leave_btn = Pill(footer, '退出房间（返回本地）', self._on_leave, 'soft', padx=12, pady=6)
+        self.leave_btn = Pill(footer, '离开房间（返回扫描）', self._on_leave, 'soft', padx=12, pady=6)
         self.leave_btn.pack(side='left')
         Pill(footer, '收起窗口', self.close, 'ghost', padx=12, pady=6).pack(side='right')
+
+    def select_tab(self, tab: str):
+        self.browser_tab = 'online' if tab == 'online' else 'lan'
+        if self.browser_tab == 'online':
+            self.lan_tab_body.pack_forget()
+            self.online_tab_body.pack(fill='x')
+            self.tab_lan_btn.set(kind='soft')
+            self.tab_online_btn.set(kind='primary')
+        else:
+            self.online_tab_body.pack_forget()
+            self.lan_tab_body.pack(fill='x')
+            self.tab_lan_btn.set(kind='primary')
+            self.tab_online_btn.set(kind='soft')
+            if not self.get_status().get('role') and not self.has_scanned:
+                self._on_scan()
+        if self.active_view == 'browser':
+            self._center()
 
     def _switch_view(self, view_name):
         if self.active_view == view_name:
@@ -848,7 +934,10 @@ class LanDialog:
 
         if not role:
             self._switch_view('browser')
-            self.status_var.set('当前：本地模式（创建房间或加入同一 Wi-Fi 下的房间，支持多人选座与观战弹幕）')
+            if self.browser_tab == 'online':
+                self.status_var.set('当前：在线联机大厅（不同网络通过 6 位房间号即可联机黑8，支持多人选座与观战）')
+            else:
+                self.status_var.set('当前：局域网大厅（扫描同一 Wi-Fi 下的房间，或切换到「在线房间」跨网联机）')
             self.status_label.configure(fg=MUTED)
             self.leave_btn.set(enabled=False)
             self._refresh_browser()
@@ -856,17 +945,23 @@ class LanDialog:
             self._switch_view('lobby')
             self.leave_btn.set(enabled=True)
             tag = '允许辅助线' if guide_allowed else '禁用辅助线'
+            is_online = bool(status.get('is_online') or roster.get('is_online'))
             members = roster.get('members') or []
             seats = roster.get('seats') or [None, None]
             my_id = roster.get('my_id', '')
             started = bool(roster.get('match_started', False))
             room_name = roster.get('room') or '黑8房间'
+            net_tag = '在线跨网' if is_online else '局域网'
             role_label = '房主' if role == 'host' else '成员'
             state_label = '对局进行中' if started else '选座准备中'
-            self.status_var.set(f'房间「{room_name}」· {role_label} · {state_label} · {len(members)} 人在线 · {tag}')
+            self.status_var.set(f'[{net_tag}] 房间「{room_name}」· {role_label} · {state_label} · {len(members)} 人在线 · {tag}')
             self.status_label.configure(fg=ACCENT if started else GOLD)
-            self.room_addr_var.set(f'房间地址: {addr}')
-            self.copy_btn.set(enabled=bool(addr))
+            if is_online:
+                self.room_addr_var.set(f'在线房间号: {addr}（把这 6 位数字发给好友即可加入）')
+                self.copy_btn.set('复制房间号', enabled=bool(addr))
+            else:
+                self.room_addr_var.set(f'房间地址: {addr}')
+                self.copy_btn.set('复制房间地址', enabled=bool(addr))
 
             members_map = {m['id']: m for m in members}
             for idx in (0, 1):
@@ -1012,13 +1107,50 @@ class LanDialog:
         if not ok:
             messagebox.showerror('创建房间失败', message, parent=self.top)
 
+    def _on_host_online(self):
+        cb = self.callbacks.get('host_online')
+        if not cb:
+            return
+        name = self.room_var.get().strip() or default_room_name()
+        self.online_host_btn.set('正在连接在线节点…', 'off', enabled=False)
+        self.top.update()
+        try:
+            ok, message = cb(name, bool(self.guide_allowed_var.get()))
+        finally:
+            if self.alive():
+                self.online_host_btn.set('🌍 创建在线房间（生成 6 位房间号）', 'primary', enabled=True)
+        if not ok and self.alive():
+            messagebox.showerror('创建在线房间失败', message, parent=self.top)
+
+    def _on_join_online(self):
+        cb = self.callbacks.get('join_online')
+        if not cb:
+            return
+        code = self.room_code_var.get().strip()
+        if not code:
+            messagebox.showinfo('加入在线房间', '请输入房主发给你的 6 位数字房间号。', parent=self.top)
+            return
+        self.online_join_btn.set('正在加入…', 'off', enabled=False)
+        self.top.update()
+        try:
+            ok, message = cb(code)
+        finally:
+            if self.alive():
+                self.online_join_btn.set('加入在线房间', 'primary', enabled=True)
+        if not ok and self.alive():
+            messagebox.showerror('加入在线房间失败', message, parent=self.top)
+
     def _on_copy_addr(self):
-        addr = self.get_status().get('address', '')
+        status = self.get_status()
+        addr = status.get('address', '')
         if not addr:
             return
         self.top.clipboard_clear()
         self.top.clipboard_append(addr)
-        self.status_var.set(f'已复制房间地址 {addr}，直接发给局域网好友即可加入')
+        if status.get('is_online'):
+            self.status_var.set(f'已复制在线房间号 {addr}，直接发给好友即可跨网加入！')
+        else:
+            self.status_var.set(f'已复制房间地址 {addr}，直接发给局域网好友即可加入')
 
     def _on_join_selected(self):
         selected = self.room_list.curselection()
@@ -1084,6 +1216,9 @@ class LanDialog:
     def _on_leave(self):
         self.callbacks['leave']()
         self.last_match_started = False
+        self._switch_view('browser')
+        if self.browser_tab == 'lan':
+            self._on_scan()
 
     def sync_chat(self, entries: list[dict]):
         if self.alive() and self.lobby_chat_view is not None:
@@ -1348,34 +1483,37 @@ def ask_startup_mode(
         w.bind('<ButtonRelease-1>', handle_edit)
     paint_profile()
 
-    # Two big prominent mode cards
+    # Three prominent mode cards: AI, LAN 8-ball, Cross-Network Online 8-ball
     cards = tk.Frame(shell, bg=BG)
     cards.pack(fill='x', pady=(0, 12))
     cards.columnconfigure(0, weight=1, uniform='modecard')
     cards.columnconfigure(1, weight=1, uniform='modecard')
+    cards.columnconfigure(2, weight=1, uniform='modecard')
 
     def pick(choice):
         state['choice'] = choice
         dialog.destroy()
 
     def make_mode_card(col, icon_text, title_text, desc_text, badge_text, accent_fg, choice):
-        card_f = tk.Frame(cards, bg=CARD, padx=16, pady=16, cursor='hand2',
+        card_f = tk.Frame(cards, bg=CARD, padx=14, pady=14, cursor='hand2',
                           highlightthickness=2, highlightbackground='#263d36')
-        card_f.grid(row=0, column=col, sticky='nsew', padx=(0 if col == 0 else 7, 7 if col == 0 else 0))
+        pad_l = 0 if col == 0 else 6
+        pad_r = 0 if col == 2 else 6
+        card_f.grid(row=0, column=col, sticky='nsew', padx=(pad_l, pad_r))
         top_r = tk.Frame(card_f, bg=CARD, cursor='hand2')
         top_r.pack(fill='x', pady=(0, 8))
-        ico = tk.Label(top_r, text=icon_text, font=(FONT, 20), fg=accent_fg, bg=CARD, cursor='hand2')
+        ico = tk.Label(top_r, text=icon_text, font=(FONT, 18), fg=accent_fg, bg=CARD, cursor='hand2')
         ico.pack(side='left')
-        badge = tk.Label(top_r, text=badge_text, font=(FONT, 8, 'bold'), fg=BG, bg=accent_fg,
-                         padx=7, pady=2, cursor='hand2')
+        badge = tk.Label(top_r, text=badge_text, font=(FONT, 7, 'bold'), fg=BG, bg=accent_fg,
+                         padx=6, pady=2, cursor='hand2')
         badge.pack(side='right', anchor='n')
-        ttl = tk.Label(card_f, text=title_text, font=(FONT, 12, 'bold'), fg=TEXT, bg=CARD, anchor='w', cursor='hand2')
+        ttl = tk.Label(card_f, text=title_text, font=(FONT, 11, 'bold'), fg=TEXT, bg=CARD, anchor='w', cursor='hand2')
         ttl.pack(fill='x', pady=(0, 4))
         dsc = tk.Label(card_f, text=desc_text, font=(FONT, 8), fg=MUTED, bg=CARD,
-                       wraplength=190, justify='left', anchor='w', cursor='hand2')
+                       wraplength=160, justify='left', anchor='w', cursor='hand2')
         dsc.pack(fill='x', pady=(0, 12))
         btn = Pill(card_f, f'进入{title_text}', lambda c=choice: pick(c),
-                   'primary' if choice == 'lan' else 'on', bold=True, padx=12, pady=6, font_size=9)
+                   'primary' if choice == 'online' else 'on', bold=True, padx=10, pady=5, font_size=8)
         btn.pack(anchor='w')
 
         def on_enter(e):
@@ -1395,9 +1533,14 @@ def ask_startup_mode(
         '单人模式', SELF_COLOR, 'ai',
     )
     make_mode_card(
-        1, '🌐', '局域网黑8',
-        '创建或加入同一 Wi-Fi 房间，支持多人选座对战、观战弹幕与气泡聊天。',
-        '联机对战', GOLD, 'lan',
+        1, '📡', '局域网黑8',
+        '扫描同一 Wi-Fi 下的房间，低延迟多人选座对战与观战弹幕。',
+        '同网联机', GOLD, 'lan',
+    )
+    make_mode_card(
+        2, '🌍', '在线联机黑8',
+        '跨网络 6 位房间号联机，不同城市/不同 Wi-Fi 也能一起打黑8。',
+        '跨网联机', ACCENT, 'online',
     )
 
     # Subtle secondary row for extra modes + exit/cancel

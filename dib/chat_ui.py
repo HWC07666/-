@@ -657,3 +657,113 @@ def ask_app_settings(root, toolbar_mode: str, current_vk: int, current_mods: int
         'mods': state['mods'],
         'label': state['label'],
     }
+
+
+def show_welcome_guide(root, version: str):
+    """First-time modal introducing core gameplay, online/LAN rooms, Moyu fishing, stickers, and F12 boss key."""
+    dialog = tk.Toplevel(root)
+    dialog.withdraw()
+    dialog.title(f'欢迎来到摸鱼台球 v{version} · 玩法与功能指南')
+    dialog.configure(bg=BG)
+    dialog.resizable(False, False)
+    dialog.attributes('-topmost', True)
+    try:
+        dialog.iconbitmap(str(card.LOGO.with_suffix('.ico')))
+    except tk.TclError:
+        pass
+
+    shell = tk.Frame(dialog, bg=BG, padx=22, pady=18)
+    shell.pack(fill='both', expand=True)
+
+    tk.Label(shell, text=f'🎱 欢迎来到摸鱼台球 v{version}！', font=(FONT, 13, 'bold'), fg=SELF_COLOR, bg=BG).pack(anchor='w')
+    tk.Label(shell, text='快速了解核心玩法与摸鱼神器功能（仅首次打开显示）',
+             font=(FONT, 8), fg=MUTED, bg=BG).pack(anchor='w', pady=(3, 12))
+
+    card_box = tk.Frame(shell, bg=CARD, padx=14, pady=12, highlightthickness=1, highlightbackground='#263d36')
+    card_box.pack(fill='x', pady=(0, 14))
+
+    sections = (
+        ('🎯 怎么打球与加塞',
+         '点顶部「▶ 开始游戏」把桌面图标变成台球！鼠标瞄准、按住左键蓄力松手击球；方向键 ↑↓←→ 调高低杆/左右塞，空格键一键回中杆。'),
+        ('🌍 局域网 & 跨网络在线联机',
+         '支持单人黑8人机、同 Wi-Fi 局域网扫描房间，以及跨网络 6 位房间号在线黑8！支持多人选座、观战、中途随时点「离开房间」换房或换模式。'),
+        ('🐟 星露谷风「摸鱼」+ 三国杀特效',
+         '不开局也能直接点「🐟摸鱼」玩小游戏赚鱼（草帽渔夫偷看时赶紧松开鼠标装乖），用鱼兑换鲜花 🌸 / 鸡蛋 🥚 在对局中砸向对手头像！'),
+        ('😊 聊天、表情包与一键偷图',
+         '对局与开局前房间均可打字和发静图/GIF 动图；按 Ctrl+V 直接从微信/QQ 导入表情包，聊天记录里看到好友表情可一键收藏。'),
+        ('🕵 一键隐藏老板键（默认 F12）',
+         '按一下 F12 瞬间隐藏整个软件并恢复真实桌面，再按恢复；点「⚙ 设置」可自由改键，还能把顶部任务栏设为「顶部自动隐藏」。'),
+    )
+    for idx, (title, body) in enumerate(sections):
+        row = tk.Frame(card_box, bg=BG, padx=10, pady=7)
+        row.pack(fill='x', pady=(0, 6 if idx < len(sections) - 1 else 0))
+        tk.Label(row, text=title, font=(FONT, 9, 'bold'), fg=GOLD, bg=BG, anchor='w').pack(fill='x')
+        tk.Label(row, text=body, font=(FONT, 8), fg=TEXT, bg=BG, wraplength=440, justify='left', anchor='w').pack(fill='x', pady=(2, 0))
+
+    footer = tk.Frame(shell, bg=BG)
+    footer.pack(fill='x')
+    Pill(footer, '我知道了，开始摸鱼！', dialog.destroy, 'primary', bold=True, padx=18, pady=7, font_size=9).pack(side='right')
+
+    dialog.bind('<Escape>', lambda e: dialog.destroy())
+    dialog.bind('<Return>', lambda e: dialog.destroy())
+    dialog.protocol('WM_DELETE_WINDOW', dialog.destroy)
+    dialog.update_idletasks()
+    monitor = win32api.MonitorFromPoint((0, 0), win32con.MONITOR_DEFAULTTOPRIMARY)
+    left, upper, right, bottom = win32api.GetMonitorInfo(monitor)['Work']
+    w, h = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
+    x = left + max(0, (right - left - w) // 2)
+    y = upper + max(0, (bottom - upper - h) // 2)
+    dialog.geometry(f'+{x}+{y}')
+    dialog.deiconify()
+    dialog.lift()
+    dialog.focus_force()
+    dialog.grab_set()
+    root.wait_window(dialog)
+
+
+def show_whats_new(root, version: str, prev_version: str, notes: str):
+    """Post-update modal shown once after upgrading to a newer version."""
+    dialog = tk.Toplevel(root)
+    dialog.withdraw()
+    dialog.title(f'摸鱼台球已更新至 v{version}')
+    dialog.configure(bg=BG)
+    dialog.resizable(False, False)
+    dialog.attributes('-topmost', True)
+    try:
+        dialog.iconbitmap(str(card.LOGO.with_suffix('.ico')))
+    except tk.TclError:
+        pass
+
+    shell = tk.Frame(dialog, bg=BG, padx=22, pady=18)
+    shell.pack(fill='both', expand=True)
+
+    sub = f'已从 v{prev_version} 成功更新到最新版本 v{version}' if prev_version else f'欢迎体验最新版本 v{version}'
+    tk.Label(shell, text=f'✨ 摸鱼台球 v{version} 更新内容', font=(FONT, 13, 'bold'), fg=SELF_COLOR, bg=BG).pack(anchor='w')
+    tk.Label(shell, text=sub, font=(FONT, 8), fg=MUTED, bg=BG).pack(anchor='w', pady=(3, 12))
+
+    card_box = tk.Frame(shell, bg=CARD, padx=14, pady=12, highlightthickness=1, highlightbackground='#263d36')
+    card_box.pack(fill='x', pady=(0, 14))
+    lines = [ln.strip() for ln in (notes or '').splitlines() if ln.strip()] or ['本次版本包含新功能与体验优化，祝摸鱼愉快！']
+    for idx, line in enumerate(lines):
+        tk.Label(card_box, text=line, font=(FONT, 9), fg=TEXT, bg=CARD,
+                 wraplength=430, justify='left', anchor='w').pack(fill='x', pady=(0, 6 if idx < len(lines) - 1 else 0))
+
+    footer = tk.Frame(shell, bg=BG)
+    footer.pack(fill='x')
+    Pill(footer, '太棒了，开始体验', dialog.destroy, 'primary', bold=True, padx=18, pady=7, font_size=9).pack(side='right')
+
+    dialog.bind('<Escape>', lambda e: dialog.destroy())
+    dialog.bind('<Return>', lambda e: dialog.destroy())
+    dialog.protocol('WM_DELETE_WINDOW', dialog.destroy)
+    dialog.update_idletasks()
+    monitor = win32api.MonitorFromPoint((0, 0), win32con.MONITOR_DEFAULTTOPRIMARY)
+    left, upper, right, bottom = win32api.GetMonitorInfo(monitor)['Work']
+    w, h = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
+    x = left + max(0, (right - left - w) // 2)
+    y = upper + max(0, (bottom - upper - h) // 2)
+    dialog.geometry(f'+{x}+{y}')
+    dialog.deiconify()
+    dialog.lift()
+    dialog.focus_force()
+    dialog.grab_set()
+    root.wait_window(dialog)

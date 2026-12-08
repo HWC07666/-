@@ -63,6 +63,7 @@ a = Analysis(
         'dib.ui',
         'dib.eight_ball',
         'dib.lan',
+        'dib.online',
         'dib.autoupdate',
         'dib.profile',
         'dib.hud',
