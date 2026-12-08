@@ -1,8 +1,8 @@
 {
-    "version":  "0.9.3",
-    "download_url":  "https://github.com/HWC07666/-/releases/download/v0.9.3/MoyuBilliards.exe",
-    "sha256":  "FE63F4A654099B0C034D5288BEB50F6E534D8184F5834CC236C13A9DB9962BB0",
-    "size":  22467329,
+    "version":  "0.9.4",
+    "download_url":  "https://github.com/HWC07666/-/releases/download/v0.9.4/MoyuBilliards.exe",
+    "sha256":  "FECD52586ADE7737EC12EB16BE41FFE04834360BF666FF5996DF981D1547230F",
+    "size":  22471460,
     "date":  "2026-12-08",
-    "notes":  "- 修复关键 Bug：Pillow 读取动态 WebP 帧时长时返回空值导致 50 FPS QQ 表情被误降速为 30 FPS（慢放 60%）的问题！现在直接解析 WebP ANMF 原始帧头，1:1 精准还原 QQ 原版 50–60 FPS 丝滑倍速 - 表情包窗口与聊天记录动图预览升级为真实时钟同步播放，彻底消除慢放拖沓感 - 动图最大分辨率提升至 112px，与牌桌气泡 1:1 清晰匹配"
+    "notes":  "- 大幅优化跨网络「在线联机黑8」流畅度（彻底告别朋友端卡顿瞬移）：改为「出杆指令同步 + 客队本地 60 FPS 物理推演 + 停球权威校准」架构 - 在线房网络流量直降约 90%，彻底避开免费公网中继节点的限流与丢包；观看对手瞄准与拉杆蓄力同步加入 60 FPS 平滑插值"
 }

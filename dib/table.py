@@ -159,6 +159,11 @@ class BilliardsMotion:
         self.guide_allowed = True
         self._guest_extrap_age = 0.0
         self._build_layout()
+        self.last_shot_info = None
+        self._guest_sim_active = False
+        self._guest_sim_shots = -1
+        self._remote_aim_target = None
+        self._remote_charge_target = None
         self.reset()
 
     @property
@@ -230,6 +235,11 @@ class BilliardsMotion:
         if player_names is not None:
             self.custom_player_names = list(player_names)
         self._build_layout()
+        self.last_shot_info = None
+        self._guest_sim_active = False
+        self._guest_sim_shots = -1
+        self._remote_aim_target = None
+        self._remote_charge_target = None
         self.reset()
 
     def reset(self):
@@ -488,6 +498,7 @@ class BilliardsMotion:
         self.spin = (0.0, 0.0)
         self.break_shot = False
         self.shots += 1
+        self.last_shot_info = (float(self.aim[0]), float(self.aim[1]), float(power_norm), float(sx), float(sy), int(self.shots))
         if self.first_shot_at is None:
             self.first_shot_at = self.clock if now is None else now
             self.clock = max(self.clock, self.first_shot_at)
@@ -995,13 +1006,135 @@ class BilliardsMotion:
         a.angle -= ny * impact * 95
         b.angle += ny * impact * 95
 
-    def step_guest_effects(self, dt):
-        """Advance local pocket-sinking effects and smooth short velocity extrapolation on LAN guests."""
+    def start_guest_shot(self, dx: float, dy: float, power: float, spin=None, *, shots: int | None = None):
+        """Begin a local 60 FPS physics simulation on an Online Guest from a Host ``shot_start`` event."""
+        length = math.hypot(dx, dy)
+        if length > 1e-6:
+            self.aim = (dx / length, dy / length)
+        power_norm = max(MIN_SHOT_CHARGE, min(1.0, float(power)))
+        sx, sy = clamp_spin(spin[0], spin[1]) if (spin is not None and len(spin) == 2) else (0.0, 0.0)
+        self.charge = power_norm
+        self.state = 'stroke'
+        self.stroke = 0.0
+        self.power = self._shot_speed(power_norm)
+        self.cue_spin_x = sx * (0.35 + 0.65 * power_norm)
+        self.cue_spin_y = sy * (0.35 + 0.65 * power_norm)
+        self.cue_strike_dir = self.aim
+        self.cue_follow_vx = 0.0
+        self.cue_follow_vy = 0.0
+        self.cue_follow_timer = 0.0
+        self.cue_spin_hit_applied = False
+        self.spin = (0.0, 0.0)
+        self.shot_pocketed = []
+        self.shot_first_hit = None
+        if shots is not None:
+            self.shots = int(shots)
+        self._guest_sim_active = True
+        self._guest_sim_shots = int(self.shots)
+        self._remote_aim_target = None
+        self._remote_charge_target = None
+
+    def _step_ball_physics(self, dt: float):
+        """Advance rolling balls, walls, collisions, spin, and pockets without rule settlement."""
+        speed = max((math.hypot(body.vx, body.vy) for body in self.active_bodies()), default=0)
+        steps = max(1, math.ceil(dt * max(180, speed / max(.5, self.white_radius) * 1.7)))
+        h = dt / steps
+        for _ in range(steps):
+            motion = {}
+            for index, body in enumerate(self.bodies):
+                if index in self.sunk:
+                    continue
+                spd = math.hypot(body.vx, body.vy)
+                pocket = self._in_pocket(body)
+                if pocket is None and spd:
+                    distance, kind, contact = self._boundary_event(
+                        (body.x, body.y), (body.vx / spd, body.vy / spd), body.radius)
+                    if kind == 'pocket' and distance <= spd * h:
+                        pocket = contact
+                body.x += body.vx * h
+                body.y += body.vy * h
+                if pocket is not None:
+                    self.sunk.add(index)
+                    if index == 0:
+                        self.white_sunk = True
+                    else:
+                        if self.is_eight_ball:
+                            num = self.ball_numbers[index - 1]
+                            if num:
+                                self.shot_pocketed.append(num)
+                        self._start_exit(index, body, pocket)
+                else:
+                    before_wall = body.x, body.y, body.vx, body.vy
+                    self._walls(body)
+                    if before_wall == (body.x, body.y, body.vx, body.vy):
+                        motion[id(body)] = before_wall
+            active = self.active_bodies()
+            self._collisions(active, h, motion)
+            if self.cue_follow_timer > 0 and 0 not in self.sunk:
+                slice_t = min(h, self.cue_follow_timer)
+                frac = slice_t / FOLLOW_DURATION
+                self.white.vx += self.cue_follow_vx * frac
+                self.white.vy += self.cue_follow_vy * frac
+                self.cue_follow_timer = max(0.0, self.cue_follow_timer - slice_t)
+            self.cue_spin_x *= math.exp(-h * 0.55)
+            self.cue_spin_y *= math.exp(-h * 0.75)
+            for body in active:
+                self._walls(body)
+                spd = math.hypot(body.vx, body.vy)
+                if spd:
+                    drag = max(0, 1 - self.height * ROLLING_DRAG * h / spd)
+                    body.vx *= drag
+                    body.vy *= drag
+                body.impact *= math.exp(-h * 12)
+                body.angle *= math.exp(-h * 4)
+
+    def step_guest_effects(self, dt, *, online_sim: bool = False):
+        """Advance pocket exits, smooth opponent cue interpolation, and local 60 FPS online physics."""
         dt = max(0, min(.05, dt))
         if self.exits:
             self.exits = {i: (x, y, tx, ty, age + dt) for i, (x, y, tx, ty, age) in self.exits.items()
                           if age + dt < EXIT_SECONDS}
-        if self.state == 'rolling' and self._guest_extrap_age < 0.036:
+
+        # Smoothly interpolate remote opponent's aim cue & pull charge at 60 FPS (masks 8Hz online aim rate)
+        if self.state == 'ready' and not self.is_local_turn():
+            blend = 1.0 - math.exp(-dt * 18.0)
+            if self._remote_aim_target is not None:
+                a0 = math.atan2(self.aim[1], self.aim[0])
+                a1 = math.atan2(self._remote_aim_target[1], self._remote_aim_target[0])
+                delta = (a1 - a0 + math.pi) % math.tau - math.pi
+                if abs(delta) < 1e-4:
+                    self.aim = self._remote_aim_target
+                else:
+                    ang = a0 + delta * blend
+                    self.aim = (math.cos(ang), math.sin(ang))
+            if self._remote_charge_target is not None:
+                diff = self._remote_charge_target - self.charge
+                self.charge = self._remote_charge_target if abs(diff) < 1e-3 else (self.charge + diff * blend)
+
+        if online_sim and self._guest_sim_active:
+            if self.state == 'stroke':
+                self.stroke += dt
+                if self.stroke >= .082:
+                    self.white.vx = self.aim[0] * self.power
+                    self.white.vy = self.aim[1] * self.power
+                    self.state = 'rolling'
+                    rem = self.stroke - .082
+                    if rem > 0:
+                        self._step_ball_physics(rem)
+            elif self.state == 'rolling':
+                self._step_ball_physics(dt)
+                stopped = (
+                    self.cue_follow_timer <= 0
+                    and max((math.hypot(body.vx, body.vy) for body in self.active_bodies()), default=0)
+                    < self.height * STOP_SPEED
+                )
+                if stopped:
+                    for body in self.bodies:
+                        body.vx = body.vy = body.impact = body.angle = 0.0
+                    self.cue_spin_x = self.cue_spin_y = 0.0
+                    self.cue_follow_vx = self.cue_follow_vy = self.cue_follow_timer = 0.0
+                    self.charge = 0.0
+        elif self.state == 'rolling' and self._guest_extrap_age < 0.036:
             step = min(dt, 0.036 - self._guest_extrap_age)
             self._guest_extrap_age += step
             left, top, right, bottom = self.bounds
@@ -1067,14 +1200,33 @@ class BilliardsMotion:
             'balls': balls,
         }
 
-    def apply_lan_state(self, msg: dict) -> bool:
-        """Apply a Host state frame onto a LAN Guest table. Returns True if sprites/geometry changed."""
+    def apply_lan_state(self, msg: dict, *, online_sim: bool = False, force: bool = False) -> bool:
+        """Apply a Host state frame onto a LAN/Online Guest table. Returns True if sprites/geometry changed."""
         if not self.is_eight_ball or self.rules is None:
             return False
         left, top, _, _ = self.bounds
         w = float(self.width)
         h = float(self.height)
         self._guest_extrap_age = 0.0
+
+        incoming_state = str(msg.get('state', self.state))
+        incoming_shots = int(msg.get('shots', self.shots))
+        incoming_serial = int(msg.get('serial', self.round_serial))
+
+        # When Online Guest is running deterministic local 60 FPS physics for the current shot,
+        # ignore stale mid-roll snapshots so high network latency never yanks rolling balls backward!
+        if (
+            online_sim
+            and not force
+            and self._guest_sim_active
+            and incoming_serial == self.round_serial
+            and incoming_shots == self._guest_sim_shots
+            and incoming_state in ('stroke', 'rolling')
+        ):
+            return False
+
+        if force or incoming_state not in ('stroke', 'rolling') or incoming_serial != self.round_serial:
+            self._guest_sim_active = False
 
         rack_changed = False
         geom = msg.get('geom')
@@ -1177,11 +1329,24 @@ class BilliardsMotion:
             if isinstance(aim, list) and len(aim) == 2:
                 length = math.hypot(float(aim[0]), float(aim[1]))
                 if length > 1e-6:
-                    self.aim = (float(aim[0]) / length, float(aim[1]) / length)
-            self.charge = float(white_info.get('charge', 0.0))
+                    target_aim = (float(aim[0]) / length, float(aim[1]) / length)
+                    if online_sim and not force and self.state == 'ready' and prev_state == 'ready' and not rack_changed:
+                        self._remote_aim_target = target_aim
+                    else:
+                        self.aim = target_aim
+                        self._remote_aim_target = target_aim
+            target_charge = float(white_info.get('charge', 0.0))
+            if online_sim and not force and self.state == 'ready' and prev_state == 'ready' and not rack_changed:
+                self._remote_charge_target = target_charge
+            else:
+                self.charge = target_charge
+                self._remote_charge_target = target_charge
             spin = white_info.get('spin')
             if isinstance(spin, list) and len(spin) == 2:
                 self.spin = clamp_spin(float(spin[0]), float(spin[1]))
+        else:
+            self._remote_aim_target = None
+            self._remote_charge_target = None
 
         self.poses = self._poses()
         # Only push Tk UI snapshot when state/turn/count/notice changes (avoid flooding Tk at 60Hz!).

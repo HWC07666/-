@@ -330,6 +330,84 @@ class OnlineAndNavTests(unittest.TestCase):
         del root
         gc.collect()
 
+    def test_online_guest_local_60fps_physics_matches_host_and_ignores_stale_midroll(self):
+        import math
+        from dib.table import BilliardsMotion
+
+        bounds = (0, 0, 1280, 720)
+        sizes = [(40, 40)] * 15
+        host_t = BilliardsMotion(bounds, sizes, mode=MODE_8BALL_LAN)
+        guest_t = BilliardsMotion(bounds, sizes, mode=MODE_8BALL_LAN)
+        host_t.lan_role = 'host'
+        host_t.lan_local_player = 0
+        host_t.lan_match_started = True
+        guest_t.lan_role = 'guest'
+        guest_t.lan_local_player = 1
+        guest_t.lan_match_started = True
+
+        # Sync initial rack & aim straight into the rack for a lively break shot
+        guest_t.apply_lan_state(host_t.export_lan_state(), online_sim=True, force=True)
+        host_t.aim = (1.0, 0.02)
+        self.assertTrue(host_t.shoot(0.68, now=1.0, spin=(0.25, 0.35)))
+        dx, dy, power_norm, sx, sy, shot_num = host_t.last_shot_info
+        pre_snap = host_t.export_lan_state()
+
+        # Guest receives shot_start and simulates locally at 60 FPS
+        guest_t.apply_lan_state(pre_snap, online_sim=True, force=True)
+        guest_t.start_guest_shot(dx, dy, power_norm, (sx, sy), shots=shot_num)
+        self.assertTrue(guest_t._guest_sim_active)
+
+        # Advance both 120 frames (2.0s) at 60 FPS; inject a stale mid-roll snapshot halfway through
+        stale_midroll = None
+        for step_idx in range(180):
+            host_t.step(1 / 60, 1.0 + (step_idx + 1) / 60)
+            guest_t.step_guest_effects(1 / 60, online_sim=True)
+            if step_idx == 15:
+                stale_midroll = host_t.export_lan_state()
+            if step_idx == 45 and stale_midroll is not None:
+                # Applying a 0.5s-old mid-roll snapshot must NOT yank guest balls backward!
+                wx_before = guest_t.white.x
+                guest_t.apply_lan_state(stale_midroll, online_sim=True)
+                self.assertAlmostEqual(guest_t.white.x, wx_before, places=4)
+            if host_t.state != 'rolling' and host_t.state != 'stroke':
+                break
+
+        # Guest local simulation actually rolled the break smoothly across the table with zero mid-roll packets!
+        moved_dist = sum(
+            math.hypot(guest_t.icons[i].x - (bounds[0] + pre_snap['balls'][i][1] * 1280),
+                       guest_t.icons[i].y - (bounds[1] + pre_snap['balls'][i][2] * 720))
+            for i in range(guest_t.active_icon_count)
+            if (i + 1) not in guest_t.sunk
+        )
+        self.assertGreater(moved_dist, 200.0)
+
+        # Authoritative settlement packet clears _guest_sim_active and aligns resting balls within < 0.1 px
+        final_snap = host_t.export_lan_state()
+        guest_t.apply_lan_state(final_snap, online_sim=True)
+        self.assertFalse(guest_t._guest_sim_active)
+        self.assertEqual(guest_t.state, host_t.state)
+        for idx in range(host_t.active_icon_count):
+            if (idx + 1) not in host_t.sunk:
+                hb, gb = host_t.icons[idx], guest_t.icons[idx]
+                self.assertLess(math.hypot(hb.x - gb.x, hb.y - gb.y), 0.1)
+
+        # Verify smooth 60 FPS opponent aim interpolation while waiting in ready state
+        guest_t.state = 'ready'
+        guest_t.rules.current_player = 0  # Host's turn
+        guest_t.aim = (1.0, 0.0)
+        guest_t.charge = 0.0
+        aim_snap = host_t.export_lan_state()
+        aim_snap['state'] = 'ready'
+        aim_snap['current_player'] = 0
+        aim_snap['white']['aim'] = [0.0, 1.0]
+        aim_snap['white']['charge'] = 0.8
+        guest_t.apply_lan_state(aim_snap, online_sim=True)
+        self.assertAlmostEqual(guest_t.charge, 0.0, places=3)  # Smoothly interpolates, doesn't hard-snap
+        for _ in range(30):
+            guest_t.step_guest_effects(1 / 60, online_sim=True)
+        self.assertGreater(guest_t.charge, 0.78)
+        self.assertGreater(guest_t.aim[1], 0.95)
+
 
 if __name__ == '__main__':
     unittest.main()

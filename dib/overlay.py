@@ -438,6 +438,8 @@ class BilliardsOverlay:
         self.lan_session = None
         self.last_lan_sync = 0.0
         self.last_lan_state_sig = None
+        self.last_lan_shot_sent = -1
+        self.last_lan_aim_sig = None
         self.last_guest_aim_sync = 0.0
         self.last_guest_aim_key = None
         self.pointer = TablePointer()
@@ -890,7 +892,8 @@ class BilliardsOverlay:
             self._poll_spin_keys(now)
             self.update_pointer(now, screen)
             if self.table.mode == MODE_8BALL_LAN and self.table.lan_role == 'guest':
-                self.table.step_guest_effects(dt)
+                is_online = bool(getattr(self.lan_session, 'is_online', False))
+                self.table.step_guest_effects(dt, online_sim=is_online)
                 self._send_guest_aim(now)
             else:
                 prev_turn = self.table.rules.current_player if self.table.rules is not None else None
@@ -1326,6 +1329,9 @@ class BilliardsOverlay:
                 elif kind == 'room_update':
                     self.table.lan_connected = True
                     self._sync_room_roster(session)
+                elif kind == 'shot_start':
+                    self._pending_guest_shot = msg
+                    self._pending_guest_state = None
                 elif kind == 'state':
                     latest_state = msg
                 elif kind in ('_disconnected', 'bye', 'busy'):
@@ -1336,12 +1342,32 @@ class BilliardsOverlay:
                     self.lan_events.put(('disconnected', reason))
                 if latest_state is not None:
                     self._pending_guest_state = latest_state
+        is_online = bool(getattr(session, 'is_online', False))
+        if session.role == 'guest' and getattr(self, '_pending_guest_shot', None) is not None:
+            shot_msg = self._pending_guest_shot
+            self._pending_guest_shot = None
+            self.table.lan_connected = True
+            snap = shot_msg.get('snap')
+            if isinstance(snap, dict):
+                rack_changed = self.table.apply_lan_state(snap, online_sim=is_online, force=True)
+                if rack_changed:
+                    self.rebuild_ball_sprites()
+                    self.hide_transient_layers()
+                    self.pointer = TablePointer()
+            if is_online:
+                self.table.start_guest_shot(
+                    float(shot_msg.get('dx', 1.0)),
+                    float(shot_msg.get('dy', 0.0)),
+                    float(shot_msg.get('power', 0.3)),
+                    shot_msg.get('spin'),
+                    shots=shot_msg.get('shots'),
+                )
         if session.role == 'guest' and getattr(self, '_pending_guest_state', None) is not None:
             msg = self._pending_guest_state
             self._pending_guest_state = None
             self.table.lan_connected = True
             prev_turn = self.table.rules.current_player if self.table.rules is not None else None
-            rack_changed = self.table.apply_lan_state(msg)
+            rack_changed = self.table.apply_lan_state(msg, online_sim=is_online)
             new_turn = self.table.rules.current_player if self.table.rules is not None else None
             if rack_changed:
                 self.rebuild_ball_sprites()
@@ -1357,7 +1383,68 @@ class BilliardsOverlay:
         rules = self.table.rules
         sig = (self.table.round_serial, self.table.state,
                rules.current_player if rules else 0, self.table.shots)
-        # 60 Hz while balls are in motion for silky-smooth seat 2 & spectator animation; 15 Hz when idle.
+        is_online = bool(getattr(session, 'is_online', False))
+
+        if is_online:
+            # 1) Reliable shot_start event: Guest simulates the full shot locally at 60 FPS!
+            shot_info = getattr(self.table, 'last_shot_info', None)
+            shot_key = (self.table.round_serial, shot_info[5]) if shot_info is not None else None
+            if (
+                self.table.state == 'stroke'
+                and shot_info is not None
+                and shot_key != self.last_lan_shot_sent
+            ):
+                dx, dy, power_norm, sx, sy, shot_num = shot_info
+                session.send({
+                    'type': 'shot_start',
+                    'snap': self.table.export_lan_state(),
+                    'dx': round(dx, 5),
+                    'dy': round(dy, 5),
+                    'power': round(power_norm, 4),
+                    'spin': [round(sx, 3), round(sy, 3)],
+                    'shots': shot_num,
+                })
+                self.last_lan_shot_sent = shot_key
+                self.last_lan_state_sig = sig
+                self.last_lan_sync = now
+                return
+
+            # 2) Authoritative transition (e.g. shot settled -> ready/ball_in_hand/finished) sent reliably!
+            if sig != self.last_lan_state_sig:
+                payload = self.table.export_lan_state()
+                if self.table.state not in ('stroke', 'rolling'):
+                    payload['_reliable'] = True
+                session.send(payload)
+                self.last_lan_state_sig = sig
+                self.last_lan_sync = now
+                self.last_lan_aim_sig = None
+                return
+
+            # 3) During rolling: ultra-low 2 Hz safety pulse (avoids public relay rate-limiting!)
+            if self.table.state in ('stroke', 'rolling'):
+                if now - self.last_lan_sync >= 0.5:
+                    session.send(self.table.export_lan_state())
+                    self.last_lan_sync = now
+                return
+
+            # 4) While aiming / idle: only send when aim/charge/spin/white actually moves (<= 8 Hz), else 0.5 Hz keepalive
+            aim_sig = (
+                round(self.table.aim[0], 3),
+                round(self.table.aim[1], 3),
+                round(self.table.charge, 2),
+                round(self.table.spin[0], 2),
+                round(self.table.spin[1], 2),
+                round(self.table.white.x),
+                round(self.table.white.y),
+            )
+            moved = (aim_sig != self.last_lan_aim_sig)
+            if (moved and now - self.last_lan_sync >= 0.125) or (now - self.last_lan_sync >= 2.0):
+                session.send(self.table.export_lan_state())
+                self.last_lan_aim_sig = aim_sig
+                self.last_lan_sync = now
+            return
+
+        # LAN (same Wi-Fi direct TCP): 60 Hz while balls move, 15 Hz when idle.
         interval = (1 / 60) if self.table.state in ('stroke', 'rolling') else (1 / 15)
         if sig != self.last_lan_state_sig or now - self.last_lan_sync >= interval:
             session.send(self.table.export_lan_state())
@@ -1368,7 +1455,8 @@ class BilliardsOverlay:
         session = self.lan_session
         if session is None or session.role != 'guest' or not session.connected:
             return
-        if self.table.is_local_turn() and self.table.state == 'ready' and now - self.last_guest_aim_sync >= 0.04:
+        min_gap = 0.125 if getattr(session, 'is_online', False) else 0.04
+        if self.table.is_local_turn() and self.table.state == 'ready' and now - self.last_guest_aim_sync >= min_gap:
             key = (
                 round(self.table.aim[0], 4),
                 round(self.table.aim[1], 4),

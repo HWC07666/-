@@ -749,7 +749,7 @@ class OnlineSession:
                     reliable.extend(self._out_reliable)
                     self._out_reliable.clear()
                 now = time.monotonic()
-                if self._out_latest and now - last_high_freq >= (1 / 35):
+                if self._out_latest and now - last_high_freq >= (1 / 10):
                     latest.extend(self._out_latest.values())
                     self._out_latest.clear()
                     last_high_freq = now
@@ -768,12 +768,13 @@ class OnlineSession:
         if self._stop.is_set() or self._mqtt is None:
             return False
         tagged = dict(message)
+        force_reliable = bool(tagged.pop('_reliable', False))
         if self.role == 'guest':
             tagged['_from'] = self.client_id
         data = json.dumps(tagged, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
         kind = tagged.get('type')
         with self._out_cond:
-            if kind in ('state', 'aim'):
+            if not force_reliable and kind in ('state', 'aim'):
                 self._out_latest[kind] = data
             else:
                 if len(self._out_reliable) > 128:
