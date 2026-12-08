@@ -44,7 +44,9 @@ from .art import (
     round_actions_layout,
     speech_bubble_art,
     spin_toast_art,
+    compose_sticker_bubble,
     sticker_bubble_art,
+    sticker_bubble_shell,
     sticker_danmaku_sprite,
     table_art,
     turn_banner_art,
@@ -294,7 +296,13 @@ class LayerSurface:
             # Layered child windows take coordinates relative to their parent.
             self.point = (x, y)
         if frame is not self.last_frame:
-            data = frame.convert('RGBa').tobytes('raw', 'BGRa')
+            data = getattr(frame, '_bgra_bytes', None)
+            if data is None:
+                data = frame.convert('RGBa').tobytes('raw', 'BGRa')
+                try:
+                    frame._bgra_bytes = data
+                except AttributeError:
+                    pass
             ctypes.memmove(self.bits, data, len(data))
             self.last_frame = frame
         win32gui.UpdateLayeredWindow(self.hwnd, 0, self.point, self.size, self.dc, (0, 0), 0, (0, 0, 255, 1), 2)
@@ -959,14 +967,20 @@ class BilliardsOverlay:
             return
         if not frames:
             return
+        sender_clean = (sender or '').strip()[:16]
+        color = SELF_GREEN if is_self else OPPONENT_YELLOW
+        direction = 'right' if slot == 'left' else 'up'
+        shell = sticker_bubble_shell(sender_clean, frames[0].width, frames[0].height, color, direction=direction)
         self.bubbles[slot] = {
             'kind': 'sticker',
-            'sender': (sender or '').strip()[:16],
+            'sender': sender_clean,
             'frames': frames,
             'durations': durations,
             'total_ms': max(1, sum(durations)),
             'last_frame_idx': -1,
-            'color': SELF_GREEN if is_self else OPPONENT_YELLOW,
+            'color': color,
+            'shell': shell,
+            'cached_hold': {},
             'started': time.perf_counter(),
         }
         self.bubble_drawn[slot] = 0.0
@@ -1808,10 +1822,22 @@ class BilliardsOverlay:
             direction = 'right' if slot == 'left' else 'up'
             if item.get('kind') == 'sticker':
                 item['last_frame_idx'] = gif_idx
-                frame, tip_x, tip_y = sticker_bubble_art(
-                    item['sender'], item['frames'][gif_idx], item['color'],
-                    direction=direction, scale_progress=sc, alpha_mul=alpha_mul,
-                )
+                shell = item.get('shell')
+                if shell is not None and not animating:
+                    cached = item['cached_hold'].get(gif_idx)
+                    if cached is None:
+                        cached = compose_sticker_bubble(shell, item['frames'][gif_idx], scale_progress=1.0, alpha_mul=1.0)
+                        item['cached_hold'][gif_idx] = cached
+                    frame, tip_x, tip_y = cached
+                elif shell is not None:
+                    frame, tip_x, tip_y = compose_sticker_bubble(
+                        shell, item['frames'][gif_idx], scale_progress=sc, alpha_mul=alpha_mul,
+                    )
+                else:
+                    frame, tip_x, tip_y = sticker_bubble_art(
+                        item['sender'], item['frames'][gif_idx], item['color'],
+                        direction=direction, scale_progress=sc, alpha_mul=alpha_mul,
+                    )
             else:
                 frame, tip_x, tip_y = speech_bubble_art(
                     item['sender'], item['text'], item['color'],

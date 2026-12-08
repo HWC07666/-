@@ -9,7 +9,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import win32api
 import win32con
-from PIL import Image, ImageTk
+from PIL import Image, ImageGrab, ImageTk
 
 from . import card, config
 from .hotkeys import format_hotkey, tk_event_to_hotkey
@@ -28,38 +28,58 @@ def _flatten_to_photo(img: Image.Image, master, bg_hex: str) -> ImageTk.PhotoIma
 
 
 class AnimatedImageLabel(tk.Label):
-    """Tk Label that plays multi-frame GIF stickers smoothly (or shows a static image)."""
+    """Tk Label that plays multi-frame GIF stickers smoothly with lazy PhotoImage creation."""
 
     def __init__(self, parent, b64: str, max_size: int, bg_hex: str, **kwargs):
         super().__init__(parent, bg=bg_hex, bd=0, **kwargs)
-        self._photos: list[ImageTk.PhotoImage] = []
+        self._bg_hex = bg_hex
+        self._raw_frames: list[Image.Image] = []
+        self._photos: list[ImageTk.PhotoImage | None] = []
         self._durations: list[int] = []
         self._index = 0
         self._job = None
         try:
             frames, durations = decode_sticker_frames(b64, max_size=max_size)
-            self._photos = [_flatten_to_photo(fr, self, bg_hex) for fr in frames]
+            self._raw_frames = list(frames)
+            self._photos = [None] * len(frames)
             self._durations = list(durations)
         except Exception:
+            self._raw_frames = []
             self._photos = []
-        if self._photos:
-            self.configure(image=self._photos[0])
-            if len(self._photos) > 1:
+        if self._raw_frames:
+            photo0 = self._photo_at(0)
+            if photo0 is not None:
+                self.configure(image=photo0)
+            if len(self._raw_frames) > 1:
                 self._schedule()
         self.bind('<Destroy>', self._on_destroy, add='+')
 
+    def _photo_at(self, idx: int) -> ImageTk.PhotoImage | None:
+        if not (0 <= idx < len(self._photos)):
+            return None
+        photo = self._photos[idx]
+        if photo is None:
+            photo = _flatten_to_photo(self._raw_frames[idx], self, self._bg_hex)
+            self._photos[idx] = photo
+        return photo
+
     def _schedule(self):
-        if not self._photos or len(self._photos) <= 1:
+        if not self._raw_frames or len(self._raw_frames) <= 1:
             return
-        dur = self._durations[self._index] if self._index < len(self._durations) else 100
+        dur = self._durations[self._index] if self._index < len(self._durations) else 95
         self._job = self.after(max(55, dur), self._next_frame)
 
     def _next_frame(self):
         self._job = None
-        if not self.winfo_exists() or not self._photos:
+        if not self.winfo_exists() or not self._raw_frames:
             return
-        self._index = (self._index + 1) % len(self._photos)
-        self.configure(image=self._photos[self._index])
+        if not self.winfo_ismapped():
+            self._job = self.after(250, self._next_frame)
+            return
+        self._index = (self._index + 1) % len(self._raw_frames)
+        photo = self._photo_at(self._index)
+        if photo is not None:
+            self.configure(image=photo)
         self._schedule()
 
     def _on_destroy(self, event=None):
@@ -69,6 +89,210 @@ class AnimatedImageLabel(tk.Label):
             except tk.TclError:
                 pass
             self._job = None
+
+
+class ScreenStickerSnipper:
+    """Full-virtual-screen region snipper to capture WeChat static stickers or record WeChat animated GIFs."""
+
+    def __init__(self, root, *, mode: str = 'static', on_done=None, on_cancel=None, on_error=None):
+        self.root = root
+        self.mode = 'gif' if mode == 'gif' else 'static'
+        self.on_done = on_done
+        self.on_cancel = on_cancel
+        self.on_error = on_error
+        self._start: tuple[int, int] | None = None
+        self._rect_id = None
+        self._size_id = None
+        self._rec_win: tk.Toplevel | None = None
+        self._closed = False
+
+        self.vx = win32api.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+        self.vy = win32api.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+        self.vw = max(1, win32api.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+        self.vh = max(1, win32api.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+
+        self.top = tk.Toplevel(root)
+        self.top.overrideredirect(True)
+        self.top.attributes('-topmost', True)
+        self.top.attributes('-alpha', 0.32)
+        self.top.configure(bg='#040808', cursor='crosshair')
+        self.top.geometry(f'{self.vw}x{self.vh}+{self.vx}+{self.vy}')
+
+        self.canvas = tk.Canvas(self.top, bg='#040808', highlightthickness=0, bd=0, cursor='crosshair')
+        self.canvas.pack(fill='both', expand=True)
+
+        # Primary monitor center banner so user immediately knows what to do
+        mon = win32api.MonitorFromPoint((0, 0), win32con.MONITOR_DEFAULTTOPRIMARY)
+        ml, mt, mr, _ = win32api.GetMonitorInfo(mon)['Work']
+        banner_x = (ml + mr) // 2 - self.vx
+        banner_y = mt + 36 - self.vy
+        tip = (
+            '🎬 拖动鼠标框选正在播放的【微信动图表情】（松手后自动录制 1.8 秒动图） · Esc / 右键取消'
+            if self.mode == 'gif'
+            else '✂ 拖动鼠标框选任意【微信/屏幕表情】松手即采集 · Esc / 右键取消'
+        )
+        self.canvas.create_rectangle(
+            banner_x - 310, banner_y - 18, banner_x + 310, banner_y + 18,
+            fill='#0f241f', outline=SELF_COLOR if self.mode == 'static' else GOLD, width=2,
+        )
+        self.canvas.create_text(banner_x, banner_y, text=tip, fill='#ffffff', font=(FONT, 10, 'bold'))
+
+        self.canvas.bind('<ButtonPress-1>', self._on_press)
+        self.canvas.bind('<B1-Motion>', self._on_drag)
+        self.canvas.bind('<ButtonRelease-1>', self._on_release)
+        self.canvas.bind('<ButtonPress-3>', self._cancel)
+        self.top.bind('<Escape>', self._cancel)
+        self.top.lift()
+        self.top.focus_force()
+
+    def _on_press(self, event):
+        self._start = (event.x, event.y)
+        color = GOLD if self.mode == 'gif' else SELF_COLOR
+        if self._rect_id is not None:
+            self.canvas.delete(self._rect_id)
+        if self._size_id is not None:
+            self.canvas.delete(self._size_id)
+        self._rect_id = self.canvas.create_rectangle(
+            event.x, event.y, event.x, event.y,
+            outline=color, width=3, fill='#1b3a32', stipple='gray25',
+        )
+        self._size_id = self.canvas.create_text(
+            event.x + 8, max(16, event.y - 14), text='', fill=color, font=(NUMBERS, 9, 'bold'), anchor='sw',
+        )
+
+    def _on_drag(self, event):
+        if self._start is None or self._rect_id is None:
+            return
+        x0, y0 = self._start
+        x1, y1 = event.x, event.y
+        self.canvas.coords(self._rect_id, x0, y0, x1, y1)
+        w, h = abs(x1 - x0), abs(y1 - y0)
+        if self._size_id is not None:
+            self.canvas.coords(self._size_id, min(x0, x1) + 4, max(16, min(y0, y1) - 8))
+            self.canvas.itemconfigure(self._size_id, text=f'{w} × {h}')
+
+    def _on_release(self, event):
+        if self._start is None:
+            self._cancel()
+            return
+        x0, y0 = self._start
+        x1, y1 = event.x, event.y
+        left, right = sorted((x0, x1))
+        top, bottom = sorted((y0, y1))
+        self._destroy_overlay()
+        if right - left < 12 or bottom - top < 12:
+            if self.on_cancel:
+                self.on_cancel()
+            return
+        sx0, sy0 = self.vx + left, self.vy + top
+        sx1, sy1 = self.vx + right, self.vy + bottom
+        # Wait 90ms so Windows fully removes our dim overlay before grabbing pixels
+        if self.mode == 'static':
+            self.root.after(90, lambda: self._capture_static(sx0, sy0, sx1, sy1))
+        else:
+            self.root.after(90, lambda: self._start_gif_record(sx0, sy0, sx1, sy1))
+
+    def _grab_region(self, sx0: int, sy0: int, sx1: int, sy1: int) -> Image.Image:
+        # Fast path: grab only the small sticker bbox directly when virtual-screen coords match physical pixels
+        if getattr(self, '_direct_bbox_ok', None) is True:
+            return ImageGrab.grab(bbox=(sx0, sy0, sx1, sy1), all_screens=True)
+        full = ImageGrab.grab(all_screens=True)
+        scale_x = full.width / max(1, self.vw)
+        scale_y = full.height / max(1, self.vh)
+        self._direct_bbox_ok = (abs(scale_x - 1.0) < 0.01 and abs(scale_y - 1.0) < 0.01)
+        cx0 = max(0, min(full.width - 1, round((sx0 - self.vx) * scale_x)))
+        cy0 = max(0, min(full.height - 1, round((sy0 - self.vy) * scale_y)))
+        cx1 = max(cx0 + 1, min(full.width, round((sx1 - self.vx) * scale_x)))
+        cy1 = max(cy0 + 1, min(full.height, round((sy1 - self.vy) * scale_y)))
+        return full.crop((cx0, cy0, cx1, cy1))
+
+    def _capture_static(self, sx0: int, sy0: int, sx1: int, sy1: int):
+        try:
+            img = self._grab_region(sx0, sy0, sx1, sy1)
+        except Exception as exc:
+            if self.on_error:
+                self.on_error(f'屏幕采集失败：{exc}')
+            return
+        if self.on_done:
+            self.on_done('static', img)
+
+    def _start_gif_record(self, sx0: int, sy0: int, sx1: int, sy1: int):
+        """Record ~18 frames over ~1.8 seconds with a lightweight non-obstructing status pill."""
+        rec = tk.Toplevel(self.root)
+        rec.overrideredirect(True)
+        rec.attributes('-topmost', True)
+        rec.configure(bg=GOLD)
+        inner = tk.Frame(rec, bg=BG, padx=10, pady=5)
+        inner.pack(padx=2, pady=2)
+        lbl_var = tk.StringVar(rec, value='🎬 正在录制微信动图… 0.0 / 1.8 秒（请保持表情不动）')
+        tk.Label(inner, textvariable=lbl_var, font=(FONT, 9, 'bold'), fg=GOLD, bg=BG).pack()
+        rec.update_idletasks()
+        rw, rh = rec.winfo_reqwidth(), rec.winfo_reqheight()
+        # Place pill safely above (or below) the capture rectangle so it never covers the sticker!
+        pill_x = max(self.vx + 8, min(self.vx + self.vw - rw - 8, (sx0 + sx1 - rw) // 2))
+        pill_y = sy0 - rh - 10 if sy0 - rh - 10 >= self.vy + 4 else sy1 + 10
+        rec.geometry(f'+{pill_x}+{pill_y}')
+        self._rec_win = rec
+
+        frames: list[Image.Image] = []
+        durations: list[int] = []
+        total_frames = 18
+        interval_ms = 100
+        started = time.perf_counter()
+        last_ts = [started]
+
+        def tick(idx: int):
+            if self._closed:
+                return
+            now = time.perf_counter()
+            try:
+                fr = self._grab_region(sx0, sy0, sx1, sy1)
+            except Exception as exc:
+                self._destroy_rec()
+                if self.on_error:
+                    self.on_error(f'录屏动图失败：{exc}')
+                return
+            if frames:
+                durations.append(max(55, min(260, round((now - last_ts[0]) * 1000))))
+            last_ts[0] = now
+            frames.append(fr)
+            elapsed = now - started
+            if rec.winfo_exists():
+                lbl_var.set(f'🎬 正在录制动图… {min(1.8, elapsed):.1f} / 1.8 秒 ({idx + 1}/{total_frames})')
+            if idx + 1 < total_frames:
+                self.root.after(interval_ms, lambda: tick(idx + 1))
+            else:
+                durations.append(interval_ms)
+                self._destroy_rec()
+                if self.on_done:
+                    self.on_done('gif', (frames, durations))
+
+        tick(0)
+
+    def _destroy_overlay(self):
+        if self.top is not None:
+            try:
+                if self.top.winfo_exists():
+                    self.top.destroy()
+            except tk.TclError:
+                pass
+            self.top = None
+
+    def _destroy_rec(self):
+        if self._rec_win is not None:
+            try:
+                if self._rec_win.winfo_exists():
+                    self._rec_win.destroy()
+            except tk.TclError:
+                pass
+            self._rec_win = None
+
+    def _cancel(self, event=None):
+        self._closed = True
+        self._destroy_overlay()
+        self._destroy_rec()
+        if self.on_cancel:
+            self.on_cancel()
 
 
 class StickerPickerDialog:
@@ -99,16 +323,22 @@ class StickerPickerDialog:
         shell.pack(fill='both', expand=True)
 
         hdr = tk.Frame(shell, bg=BG)
-        hdr.pack(fill='x', pady=(0, 8))
+        hdr.pack(fill='x', pady=(0, 6))
         tk.Label(hdr, text='😊 我的表情包', font=(FONT, 12, 'bold'), fg=TEXT, bg=BG).pack(side='left')
-        Pill(hdr, '📁 导入图片/GIF', self._on_import_files, 'soft', padx=9, pady=4, font_size=8).pack(side='right')
-        Pill(hdr, '📋 粘贴导入 (Ctrl+V)', self._on_paste, 'primary', bold=True, padx=10, pady=4, font_size=8).pack(side='right', padx=(0, 6))
+        Pill(hdr, '📁 导入文件', self._on_import_files, 'ghost', padx=8, pady=4, font_size=8).pack(side='right')
+
+        tools = tk.Frame(shell, bg=BG)
+        tools.pack(fill='x', pady=(0, 6))
+        Pill(tools, '📋 粘贴 (Ctrl+V)', self._on_paste, 'primary', bold=True, padx=9, pady=4, font_size=8).pack(side='left', padx=(0, 6))
+        Pill(tools, '✂ 截微信静图', lambda: self._on_snip('static'), 'on', padx=9, pady=4, font_size=8).pack(side='left', padx=(0, 6))
+        Pill(tools, '🎬 录微信动图', lambda: self._on_snip('gif'), 'gold', padx=9, pady=4, font_size=8).pack(side='left')
 
         self.hint_var = tk.StringVar(
             self.top,
-            value='微信/QQ 复制表情或截图后按 Ctrl+V 直接入库 · 支持静态图与轻量 GIF · 点击发送',
+            value='QQ 可直接复制按 Ctrl+V；微信表情没法复制时，点「✂ 截微信静图」或「🎬 录微信动图」框选即可！',
         )
-        self.hint_lbl = tk.Label(shell, textvariable=self.hint_var, font=(FONT, 8), fg=MUTED, bg=BG, anchor='w')
+        self.hint_lbl = tk.Label(shell, textvariable=self.hint_var, font=(FONT, 8), fg=MUTED, bg=BG,
+                                 anchor='w', wraplength=418, justify='left')
         self.hint_lbl.pack(fill='x', pady=(0, 8))
 
         # Scrollable grid body
@@ -151,9 +381,10 @@ class StickerPickerDialog:
             sub.pack()
 
             def _send(e, it=item):
-                if self.on_send_sticker:
-                    self.on_send_sticker(it)
+                cb = self.on_send_sticker
                 self.close()
+                if cb:
+                    cb(it)
 
             def _enter(e, f=cell):
                 f.configure(highlightbackground=SELF_COLOR)
@@ -187,7 +418,7 @@ class StickerPickerDialog:
             self.hint_lbl.configure(fg=WARN)
             return
         if not added:
-            self.hint_var.set('剪贴板里暂无图片（请先在微信/QQ右键复制图片，或用 Win+Shift+S 截图后再粘贴）')
+            self.hint_var.set('剪贴板里暂无图片（微信表情无复制按钮时，请直接点上方「✂ 截微信静图」或「🎬 录微信动图」框选！）')
             self.hint_lbl.configure(fg=WARN)
             return
         new_cnt = sum(1 for _, is_new in added if is_new)
@@ -199,11 +430,60 @@ class StickerPickerDialog:
             self.hint_lbl.configure(fg=ACCENT)
         self.refresh()
 
+    def _on_snip(self, mode: str):
+        if not self.alive():
+            return
+        self.top.withdraw()
+
+        def restore_picker():
+            if self.alive():
+                self.top.deiconify()
+                self.top.lift()
+                self.top.focus_set()
+
+        def done(kind, payload):
+            restore_picker()
+            if not self.alive():
+                return
+            try:
+                if kind == 'static':
+                    item, is_new = self.store.add_image(payload, label='截屏表情')
+                else:
+                    frames, durations = payload
+                    item, is_new = self.store.add_frames(frames, durations, label='录屏动图')
+                if is_new:
+                    tag = '动图 GIF' if item.fmt == 'gif' else '静态表情'
+                    self.hint_var.set(f'🎉 成功采集{tag}！点击即可发送到牌桌')
+                    self.hint_lbl.configure(fg=SELF_COLOR)
+                else:
+                    self.hint_var.set('这张表情包已经在你的仓库里啦~')
+                    self.hint_lbl.configure(fg=ACCENT)
+                self.refresh()
+            except Exception as exc:
+                self.hint_var.set(f'采集编码失败：{exc}')
+                self.hint_lbl.configure(fg=WARN)
+
+        def cancelled():
+            restore_picker()
+            if self.alive():
+                self.hint_var.set('已取消屏幕框选采集')
+                self.hint_lbl.configure(fg=MUTED)
+
+        def failed(msg: str):
+            restore_picker()
+            if self.alive():
+                self.hint_var.set(msg)
+                self.hint_lbl.configure(fg=WARN)
+
+        self.root.after(120, lambda: ScreenStickerSnipper(
+            self.root, mode=mode, on_done=done, on_cancel=cancelled, on_error=failed,
+        ))
+
     def _on_import_files(self):
         paths = filedialog.askopenfilenames(
             parent=self.top,
-            title='选择要导入的表情包（支持多选静态图片和 GIF 动图）',
-            filetypes=[('图片与动图', '*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp'), ('所有文件', '*.*')],
+            title='选择要导入的表情包（支持多选静态图片、GIF 动图或无后缀图片文件）',
+            filetypes=[('图片与动图', '*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp'), ('所有文件（含无后缀）', '*.*')],
         )
         if not paths:
             return

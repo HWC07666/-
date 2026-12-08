@@ -230,6 +230,52 @@ class MoyuStickersAndFxTests(unittest.TestCase):
                 import gc
                 gc.collect()
 
+    def test_wechat_extensionless_html_and_gif_smooth_rendering(self):
+        from dib.art import compose_sticker_bubble, sticker_bubble_shell
+        from dib.stickers import _extract_html_image_paths, _try_encode_path, encode_sticker_frames
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            # 1) Extensionless WeChat-style GIF file must still decode and preserve animation
+            noext = tmp_dir / 'a1b2c3d4e5f67890abcdef1234567890'
+            f1 = Image.new('RGBA', (80, 80), (220, 60, 60, 255))
+            f2 = Image.new('RGBA', (80, 80), (60, 220, 120, 255))
+            f3 = Image.new('RGBA', (80, 80), (60, 120, 220, 255))
+            f1.save(noext, format='GIF', save_all=True, append_images=[f2, f3], duration=70, loop=0)
+            res = _try_encode_path(noext)
+            self.assertIsNotNone(res)
+            sid, fmt, b64 = res
+            self.assertEqual(fmt, 'gif')
+            frames, durs = decode_sticker_frames(b64, max_size=110)
+            self.assertEqual(len(frames), 3)
+            self.assertTrue(all(45 <= d <= 260 for d in durs))
+
+            # 2) HTML Format <img src="file:///..."> extraction
+            uri_path = str(noext).replace('\\', '/')
+            html = f'<html><body><img src="file:///{uri_path}"></body></html>'.encode('utf-8')
+            extracted = _extract_html_image_paths(html)
+            self.assertEqual(len(extracted), 1)
+            self.assertEqual(extracted[0], noext)
+
+            # 3) Screen-recorded frames -> animated GIF when moving, static when still
+            _, rec_fmt, _ = encode_sticker_frames([f1, f2, f3], [100, 100, 100])
+            self.assertEqual(rec_fmt, 'gif')
+            _, still_fmt, _ = encode_sticker_frames([f1, f1.copy(), f1.copy()], [100, 100, 100])
+            self.assertNotEqual(still_fmt, 'gif')
+
+            # 4) StickerStore add_image & add_frames + pre-rendered bubble shell fast composition
+            store = StickerStore(tmp_dir / 'store')
+            it_img, added1 = store.add_image(f1, label='微信静图')
+            it_gif, added2 = store.add_frames([f1, f2, f3], [90, 90, 90], label='微信动图')
+            self.assertTrue(added1 and added2)
+            self.assertEqual(it_gif.fmt, 'gif')
+
+            shell = sticker_bubble_shell('摸鱼大王', frames[0].width, frames[0].height, (92, 214, 160), direction='up')
+            composed0, tx0, ty0 = compose_sticker_bubble(shell, frames[0])
+            composed1, tx1, ty1 = compose_sticker_bubble(shell, frames[1])
+            self.assertEqual(composed0.size, composed1.size)
+            self.assertEqual((tx0, ty0), (tx1, ty1))
+
 
 if __name__ == '__main__':
     unittest.main()

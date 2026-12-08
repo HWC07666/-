@@ -5,18 +5,25 @@ import base64
 import hashlib
 import io
 import json
+import re
 import time
+import urllib.parse
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageGrab, ImageOps, ImageSequence
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageGrab, ImageOps, ImageSequence
+
+try:
+    import win32clipboard
+except ImportError:  # pragma: no cover
+    win32clipboard = None
 
 MAX_STATIC_DIM = 128
-MAX_GIF_DIM = 96
-MAX_GIF_FRAMES = 18
+MAX_GIF_DIM = 92
+MAX_GIF_FRAMES = 28
 MAX_STATIC_BYTES = 45_000
-MAX_GIF_BYTES = 180_000
+MAX_GIF_BYTES = 165_000
 MAX_PAYLOAD_B64 = 260_000
 
 BUILTIN_STICKERS: tuple[tuple[str, str, str, tuple[int, int, int], tuple[int, int, int]], ...] = (
@@ -149,43 +156,66 @@ def encode_sticker_image(img: Image.Image) -> tuple[str, str, str]:
     is_animated = bool(getattr(img, 'is_animated', False) and n_frames > 1)
 
     if is_animated:
-        raw_frames: list[tuple[Image.Image, int]] = []
-        step = max(1, (n_frames + MAX_GIF_FRAMES - 1) // MAX_GIF_FRAMES)
-        for idx, frame in enumerate(ImageSequence.Iterator(img)):
-            if idx % step != 0:
-                continue
-            dur = int(frame.info.get('duration', 90) or 90) * step
-            dur = max(55, min(280, dur))
-            raw_frames.append((frame.convert('RGBA'), dur))
-            if len(raw_frames) >= MAX_GIF_FRAMES:
+        # Read all frames sequentially so Pillow properly composites GIF delta frames,
+        # then sample evenly across the timeline up to MAX_GIF_FRAMES for smooth playback.
+        all_frames: list[tuple[Image.Image, int]] = []
+        for frame in ImageSequence.Iterator(img):
+            dur = int(frame.info.get('duration', 80) or 80)
+            dur = max(35, min(250, dur))
+            all_frames.append((frame.convert('RGBA'), dur))
+            if len(all_frames) >= 120:
                 break
 
+        raw_frames: list[tuple[Image.Image, int]] = []
+        if len(all_frames) <= MAX_GIF_FRAMES:
+            raw_frames = [(fr, max(45, min(200, dur))) for fr, dur in all_frames]
+        else:
+            # Uniform index picking while accumulating skipped frame durations so playback speed stays true!
+            total_n = len(all_frames)
+            picks = [round(i * (total_n - 1) / (MAX_GIF_FRAMES - 1)) for i in range(MAX_GIF_FRAMES)]
+            seen_idx = set()
+            unique_picks = []
+            for p in picks:
+                if p not in seen_idx:
+                    seen_idx.add(p)
+                    unique_picks.append(p)
+            for pos, start_idx in enumerate(unique_picks):
+                end_idx = unique_picks[pos + 1] if pos + 1 < len(unique_picks) else total_n
+                acc_dur = sum(all_frames[k][1] for k in range(start_idx, max(start_idx + 1, end_idx)))
+                raw_frames.append((all_frames[start_idx][0], max(45, min(180, acc_dur))))
+
         if len(raw_frames) >= 2:
-            for dim in (MAX_GIF_DIM, 80, 68):
+            for dim, colors in ((MAX_GIF_DIM, 160), (80, 128), (68, 96)):
                 tw, th = _fit_size(raw_frames[0][0].width, raw_frames[0][0].height, dim)
                 pal_frames = []
                 durations = []
                 for fr, dur in raw_frames:
-                    resized = fr.resize((tw, th), Image.Resampling.LANCZOS)
-                    # Convert RGBA -> palette with clean transparency index 255
+                    resized = fr.resize((tw, th), Image.Resampling.BILINEAR) if (tw, th) != fr.size else fr
                     alpha = resized.getchannel('A')
-                    pal = resized.convert('RGB').quantize(colors=255, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.FLOYDSTEINBERG)
-                    mask = alpha.point(lambda a: 255 if a < 96 else 0)
-                    pal.paste(255, mask)
+                    has_trans = alpha.getextrema()[0] < 96
+                    pal = resized.convert('RGB').quantize(
+                        colors=min(255, colors),
+                        method=Image.Quantize.FASTOCTREE,
+                        dither=Image.Dither.NONE,
+                    )
+                    if has_trans:
+                        mask = alpha.point(lambda a: 255 if a < 96 else 0)
+                        pal.paste(255, mask)
                     pal_frames.append(pal)
                     durations.append(dur)
                 buf = io.BytesIO()
-                pal_frames[0].save(
-                    buf,
+                save_kw = dict(
                     format='GIF',
                     save_all=True,
                     append_images=pal_frames[1:],
                     duration=durations,
                     loop=0,
-                    transparency=255,
                     disposal=2,
                     optimize=True,
                 )
+                if any(fr.getchannel('A').getextrema()[0] < 96 for fr, _ in raw_frames[:3]):
+                    save_kw['transparency'] = 255
+                pal_frames[0].save(buf, **save_kw)
                 data = buf.getvalue()
                 if len(data) <= MAX_GIF_BYTES:
                     sid = hashlib.sha256(data).hexdigest()[:12]
@@ -239,20 +269,209 @@ def encode_sticker_file(path: str | Path) -> tuple[str, str, str]:
         return encode_sticker_image(img)
 
 
+def encode_sticker_bytes(raw: bytes) -> tuple[str, str, str]:
+    with Image.open(io.BytesIO(raw)) as img:
+        return encode_sticker_image(img)
+
+
+def _frames_similar(a: Image.Image, b: Image.Image) -> bool:
+    """Fast check whether two small RGB frames are virtually identical."""
+    if a.size != b.size:
+        return False
+    diff = ImageChops.difference(a, b)
+    extrema = diff.getextrema()
+    # extrema is ((minR, maxR), (minG, maxG), (minB, maxB))
+    return all(hi <= 6 for _, hi in extrema)
+
+
+def encode_sticker_frames(
+    frames: list[Image.Image],
+    durations_ms: list[int] | None = None,
+) -> tuple[str, str, str]:
+    """Encode a list of captured screen frames into an animated GIF sticker (or static image if still)."""
+    if not frames:
+        raise ValueError('未捕获到有效画面')
+    durs = list(durations_ms) if durations_ms and len(durations_ms) == len(frames) else [110] * len(frames)
+
+    # Downsample to thumbnail for fast duplicate merging while keeping full quality frames
+    merged_frames: list[Image.Image] = []
+    merged_durs: list[int] = []
+    prev_probe: Image.Image | None = None
+    for fr, dur in zip(frames, durs):
+        rgba = fr.convert('RGBA')
+        probe = rgba.convert('RGB').resize((48, 48), Image.Resampling.BILINEAR)
+        if prev_probe is not None and _frames_similar(prev_probe, probe):
+            merged_durs[-1] = min(450, merged_durs[-1] + max(55, int(dur)))
+        else:
+            merged_frames.append(rgba)
+            merged_durs.append(max(55, min(320, int(dur))))
+            prev_probe = probe
+
+    # If the captured sticker didn't animate at all, save as a sharper static sticker!
+    if len(merged_frames) <= 1:
+        return encode_sticker_image(merged_frames[0])
+
+    # Cap frame count evenly
+    if len(merged_frames) > MAX_GIF_FRAMES:
+        step = max(1, (len(merged_frames) + MAX_GIF_FRAMES - 1) // MAX_GIF_FRAMES)
+        merged_frames = merged_frames[::step][:MAX_GIF_FRAMES]
+        merged_durs = [min(320, d * step) for d in merged_durs[::step][:MAX_GIF_FRAMES]]
+
+    for dim in (MAX_GIF_DIM, 80, 68):
+        tw, th = _fit_size(merged_frames[0].width, merged_frames[0].height, dim)
+        pal_frames = []
+        for fr in merged_frames:
+            resized = fr.resize((tw, th), Image.Resampling.LANCZOS)
+            pal = resized.convert('RGB').quantize(
+                colors=255, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.FLOYDSTEINBERG
+            )
+            pal_frames.append(pal)
+        buf = io.BytesIO()
+        pal_frames[0].save(
+            buf,
+            format='GIF',
+            save_all=True,
+            append_images=pal_frames[1:],
+            duration=merged_durs,
+            loop=0,
+            disposal=2,
+            optimize=True,
+        )
+        data = buf.getvalue()
+        if len(data) <= MAX_GIF_BYTES:
+            sid = hashlib.sha256(data).hexdigest()[:12]
+            return sid, 'gif', base64.b64encode(data).decode('ascii')
+
+    # Fallback: slightly smaller GIF with fewer frames
+    trimmed = merged_frames[:10]
+    trimmed_durs = merged_durs[:10]
+    tw, th = _fit_size(trimmed[0].width, trimmed[0].height, 64)
+    pal_frames = [
+        fr.resize((tw, th), Image.Resampling.LANCZOS).convert('RGB').quantize(colors=128, method=Image.Quantize.FASTOCTREE)
+        for fr in trimmed
+    ]
+    buf = io.BytesIO()
+    pal_frames[0].save(
+        buf, format='GIF', save_all=True, append_images=pal_frames[1:],
+        duration=trimmed_durs, loop=0, disposal=2, optimize=True,
+    )
+    data = buf.getvalue()
+    sid = hashlib.sha256(data).hexdigest()[:12]
+    return sid, 'gif', base64.b64encode(data).decode('ascii')
+
+
+_IMG_SRC_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
+_MAX_IMPORT_FILE_BYTES = 25 * 1024 * 1024
+
+
+def _extract_html_image_paths(html_bytes: bytes) -> list[Path]:
+    """Extract local image file paths referenced by ``<img src="...">`` in Windows ``HTML Format``."""
+    text = html_bytes.decode('utf-8', errors='ignore')
+    paths: list[Path] = []
+    seen: set[str] = set()
+    for match in _IMG_SRC_RE.finditer(text):
+        src = match.group(1).strip()
+        if not src:
+            continue
+        candidate: str | None = None
+        if src.lower().startswith('file:///'):
+            raw_path = urllib.parse.unquote(src[8:])
+            candidate = raw_path.replace('/', '\\')
+        elif src.lower().startswith('file://'):
+            raw_path = urllib.parse.unquote(src[7:])
+            candidate = raw_path.replace('/', '\\')
+        elif len(src) >= 3 and src[1] == ':' and src[2] in ('\\', '/'):
+            candidate = urllib.parse.unquote(src)
+        if candidate:
+            key = candidate.lower()
+            if key not in seen:
+                seen.add(key)
+                paths.append(Path(candidate))
+    return paths
+
+
+def _try_encode_path(path: Path) -> tuple[str, str, str] | None:
+    """Open any local file (including extensionless WeChat cache files) if it is a valid image."""
+    try:
+        if not path.is_file():
+            return None
+        size = path.stat().st_size
+        if size <= 0 or size > _MAX_IMPORT_FILE_BYTES:
+            return None
+        return encode_sticker_file(path)
+    except Exception:
+        return None
+
+
 def import_from_clipboard() -> list[tuple[str, str, str]]:
-    """Read image(s) or copied image file path(s) from the Windows clipboard."""
-    clip = ImageGrab.grabclipboard()
+    """Read image(s), animated GIFs, HTML ``<img>`` paths, or extensionless image files from Windows clipboard."""
     results: list[tuple[str, str, str]] = []
+
+    if win32clipboard is not None:
+        opened = False
+        try:
+            win32clipboard.OpenClipboard()
+            opened = True
+
+            # 1) CF_HDROP file list (QQ/WeChat copied sticker files — may have NO extension!)
+            if win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_HDROP):
+                try:
+                    dropped = win32clipboard.GetClipboardData(win32clipboard.CF_HDROP)
+                    for entry in dropped or ():
+                        encoded = _try_encode_path(Path(str(entry)))
+                        if encoded is not None:
+                            results.append(encoded)
+                except Exception:
+                    pass
+            if results:
+                return results
+
+            # 2) Registered raw binary image formats (preserves animated GIF & PNG transparency)
+            for fmt_name in ('GIF', 'image/gif', 'PNG', 'image/png', 'image/webp', 'JFIF', 'image/jpeg'):
+                try:
+                    fmt_id = win32clipboard.RegisterClipboardFormat(fmt_name)
+                    if win32clipboard.IsClipboardFormatAvailable(fmt_id):
+                        raw = win32clipboard.GetClipboardData(fmt_id)
+                        if isinstance(raw, (bytes, bytearray)) and len(raw) > 8:
+                            results.append(encode_sticker_bytes(bytes(raw)))
+                            return results
+                except Exception:
+                    continue
+
+            # 3) HTML Format (<img src="file:///..."> from QQ / WeChat / browsers)
+            try:
+                html_fmt = win32clipboard.RegisterClipboardFormat('HTML Format')
+                if win32clipboard.IsClipboardFormatAvailable(html_fmt):
+                    raw_html = win32clipboard.GetClipboardData(html_fmt)
+                    if isinstance(raw_html, str):
+                        raw_html = raw_html.encode('utf-8', errors='ignore')
+                    if isinstance(raw_html, (bytes, bytearray)):
+                        for p in _extract_html_image_paths(bytes(raw_html)):
+                            encoded = _try_encode_path(p)
+                            if encoded is not None:
+                                results.append(encoded)
+                        if results:
+                            return results
+            except Exception:
+                pass
+        except Exception:
+            pass
+        finally:
+            if opened:
+                try:
+                    win32clipboard.CloseClipboard()
+                except Exception:
+                    pass
+
+    # 4) Fallback: Pillow ImageGrab (handles CF_DIB / CF_DIBV5 / Win+Shift+S / Alt+A screenshots)
+    clip = ImageGrab.grabclipboard()
     if isinstance(clip, Image.Image):
         results.append(encode_sticker_image(clip))
     elif isinstance(clip, list):
         for entry in clip:
-            p = Path(str(entry))
-            if p.is_file() and p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'):
-                try:
-                    results.append(encode_sticker_file(p))
-                except Exception:
-                    continue
+            encoded = _try_encode_path(Path(str(entry)))
+            if encoded is not None:
+                results.append(encoded)
     return results
 
 
@@ -271,8 +490,8 @@ def decode_sticker_frames(b64: str, max_size: int = 112) -> tuple[tuple[Image.Im
                 rgba = fr.convert('RGBA')
                 tw, th = _fit_size(rgba.width, rgba.height, max_size)
                 if (tw, th) != rgba.size:
-                    rgba = rgba.resize((tw, th), Image.Resampling.LANCZOS)
-                dur = max(55, min(300, int(fr.info.get('duration', 95) or 95)))
+                    rgba = rgba.resize((tw, th), Image.Resampling.BILINEAR)
+                dur = max(45, min(260, int(fr.info.get('duration', 85) or 85)))
                 frames.append(rgba)
                 durations.append(dur)
         else:
@@ -390,6 +609,19 @@ class StickerStore:
     def add_file(self, path: str | Path) -> tuple[StickerItem, bool]:
         sid, fmt, b64 = encode_sticker_file(path)
         return self.add_encoded(sid, fmt, b64, label=Path(path).stem[:16])
+
+    def add_image(self, img: Image.Image, label: str = '') -> tuple[StickerItem, bool]:
+        sid, fmt, b64 = encode_sticker_image(img)
+        return self.add_encoded(sid, fmt, b64, label=label[:16])
+
+    def add_frames(
+        self,
+        frames: list[Image.Image],
+        durations_ms: list[int] | None = None,
+        label: str = '',
+    ) -> tuple[StickerItem, bool]:
+        sid, fmt, b64 = encode_sticker_frames(frames, durations_ms)
+        return self.add_encoded(sid, fmt, b64, label=label[:16])
 
     def add_from_clipboard(self) -> list[tuple[StickerItem, bool]]:
         encoded = import_from_clipboard()

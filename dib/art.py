@@ -747,31 +747,29 @@ def speech_bubble_art(
     return base, round(tip_x), round(tip_y)
 
 
-def sticker_bubble_art(
+def sticker_bubble_shell(
     sender: str,
-    sticker_image: Image.Image,
+    st_w: int,
+    st_h: int,
     accent_color,
     *,
     direction: str = 'up',
-    scale_progress: float = 1.0,
-    alpha_mul: float = 1.0,
 ):
-    """Render a speech bubble carrying a static or animated sticker frame from a player's avatar."""
+    """Pre-render the static bubble shell (shadow, border, tail, sender name) once per sticker bubble."""
     sender = (sender or '').strip()[:16]
     name_font = _credit_font(12)
     measure = ImageDraw.Draw(Image.new('RGBA', (1, 1)))
     name_w = measure.textlength(sender, font=name_font) if sender else 0
     name_h = (name_font.size + 6) if sender else 0
 
-    st = sticker_image.convert('RGBA')
     max_s = 110
-    if st.width > max_s or st.height > max_s:
-        ratio = max_s / max(st.width, st.height)
-        st = st.resize((max(1, round(st.width * ratio)), max(1, round(st.height * ratio))), Image.Resampling.LANCZOS)
+    if st_w > max_s or st_h > max_s:
+        ratio = max_s / max(1, max(st_w, st_h))
+        st_w, st_h = max(1, round(st_w * ratio)), max(1, round(st_h * ratio))
 
     pad_x, pad_y = 12, 10
-    box_w = max(84, math.ceil(max(st.width, name_w) + pad_x * 2))
-    box_h = max(72, math.ceil(pad_y * 2 + name_h + st.height))
+    box_w = max(84, math.ceil(max(st_w, name_w) + pad_x * 2))
+    box_h = max(72, math.ceil(pad_y * 2 + name_h + st_h))
 
     tail = 11
     margin = 4
@@ -812,19 +810,50 @@ def sticker_bubble_art(
     tdraw = ImageDraw.Draw(base)
     if sender:
         tdraw.text((bx0 + pad_x, by0 + pad_y - 1), sender, font=name_font, anchor='lt', fill=(*accent_color[:3], 245))
-    sx = bx0 + (box_w - st.width) // 2
+    sx = bx0 + (box_w - st_w) // 2
     sy = by0 + pad_y + name_h
+    return base, sx, sy, st_w, st_h, float(tip_x), float(tip_y)
+
+
+def compose_sticker_bubble(
+    shell,
+    sticker_image: Image.Image,
+    *,
+    scale_progress: float = 1.0,
+    alpha_mul: float = 1.0,
+):
+    """Fast-composite a GIF/static sticker frame onto a pre-rendered bubble shell."""
+    base_shell, sx, sy, st_w, st_h, tip_x, tip_y = shell
+    base = base_shell.copy()
+    st = sticker_image if sticker_image.mode == 'RGBA' else sticker_image.convert('RGBA')
+    if (st.width, st.height) != (st_w, st_h):
+        st = st.resize((st_w, st_h), Image.Resampling.BILINEAR)
     base.alpha_composite(st, (sx, sy))
 
     sc = max(0.18, min(1.0, float(scale_progress)))
     if sc < 0.995:
-        base = base.resize((max(2, round(full_w * sc)), max(2, round(full_h * sc))), Image.Resampling.BICUBIC)
+        base = base.resize((max(2, round(base.width * sc)), max(2, round(base.height * sc))), Image.Resampling.BILINEAR)
         tip_x *= sc
         tip_y *= sc
     am = max(0.0, min(1.0, float(alpha_mul)))
     if am < 0.995:
         base.putalpha(base.getchannel('A').point([round(v * am) for v in range(256)]))
     return base, round(tip_x), round(tip_y)
+
+
+def sticker_bubble_art(
+    sender: str,
+    sticker_image: Image.Image,
+    accent_color,
+    *,
+    direction: str = 'up',
+    scale_progress: float = 1.0,
+    alpha_mul: float = 1.0,
+):
+    """Render a speech bubble carrying a static or animated sticker frame from a player's avatar."""
+    st = sticker_image if sticker_image.mode == 'RGBA' else sticker_image.convert('RGBA')
+    shell = sticker_bubble_shell(sender, st.width, st.height, accent_color, direction=direction)
+    return compose_sticker_bubble(shell, st, scale_progress=scale_progress, alpha_mul=alpha_mul)
 
 
 def sticker_danmaku_sprite(sender: str, sticker_image: Image.Image, color, font_size: int = 18):
