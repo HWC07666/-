@@ -64,6 +64,21 @@ def spin_label(sx: float, sy: float) -> str:
     return '+'.join(parts) if parts else '微调'
 
 
+def step_spin(sx: float, sy: float, dx: int, dy: int, step: float = 0.42) -> tuple[float, float]:
+    """Adjust cue hit-point by one keyboard step (``dx``, ``dy`` in {-1, 0, 1}).
+
+    Example from center (0, 0): Up -> (0, 0.42) '高杆'; then Left -> (-0.42, 0.42) '高杆+左塞'.
+    Snaps near-zero axes cleanly back to 0.0 when stepping back toward center.
+    """
+    nx = float(sx) + int(dx) * step
+    ny = float(sy) + int(dy) * step
+    if dx != 0 and abs(nx) < step * 0.35:
+        nx = 0.0
+    if dy != 0 and abs(ny) < step * 0.35:
+        ny = 0.0
+    return clamp_spin(nx, ny)
+
+
 @dataclass(frozen=True)
 class RoundSnapshot:
     """Value-only state, captured by the animation thread after a complete update."""

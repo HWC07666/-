@@ -4,9 +4,10 @@ from __future__ import annotations
 import time
 import unittest
 
+from dib.art import spin_toast_art
 from dib.eight_ball import MODE_8BALL_LAN, MODE_8BALL_PVP
 from dib.lan import LanScanner, LanSession, parse_address
-from dib.table import BilliardsMotion, clamp_spin, spin_label
+from dib.table import BilliardsMotion, clamp_spin, spin_label, step_spin
 
 
 class SpinPhysicsTests(unittest.TestCase):
@@ -42,6 +43,22 @@ class SpinPhysicsTests(unittest.TestCase):
         self.assertEqual(spin_label(0.0, -0.7), '低杆')
         self.assertEqual(spin_label(0.6, 0.5), '高杆+右塞')
         self.assertEqual(spin_label(-0.6, -0.5), '低杆+左塞')
+
+    def test_keyboard_step_spin_and_toast(self):
+        # Start at 中杆 (0, 0) -> Up => 高杆 -> Left => 高杆+左塞 -> Down => 左塞 -> Right => 中杆
+        sx, sy = 0.0, 0.0
+        sx, sy = step_spin(sx, sy, 0, 1)
+        self.assertEqual(spin_label(sx, sy), '高杆')
+        sx, sy = step_spin(sx, sy, -1, 0)
+        self.assertEqual(spin_label(sx, sy), '高杆+左塞')
+        toast = spin_toast_art(sx, sy, spin_label(sx, sy))
+        self.assertEqual(toast.mode, 'RGBA')
+        self.assertGreater(toast.width, 100)
+        sx, sy = step_spin(sx, sy, 0, -1)
+        self.assertEqual(spin_label(sx, sy), '左塞')
+        sx, sy = step_spin(sx, sy, 1, 0)
+        self.assertEqual((sx, sy), (0.0, 0.0))
+        self.assertEqual(spin_label(sx, sy), '中杆')
 
     def test_topspin_follows_forward_and_backspin_draws_backward(self):
         t_center, target_c = self._make_straight_hit_table()

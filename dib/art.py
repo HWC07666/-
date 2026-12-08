@@ -1021,3 +1021,52 @@ def gift_effect_art(kind: str, progress: float, sender_name: str = '') -> Image.
         td.text((size / 2, py0 + ph / 2), tag, font=font, anchor='mm', fill=fg_col)
 
     return out
+
+
+def spin_toast_art(sx: float, sy: float, label: str, *, alpha_mul: float = 1.0) -> Image.Image:
+    """Render a compact floating cue-ball hit-point diagram + Chinese spin label for keyboard adjustments."""
+    s = 2
+    ball_d = 38
+    font = _credit_font(14)
+    sub_font = _credit_font(10)
+    measure = ImageDraw.Draw(Image.new('RGBA', (1, 1)))
+    lw = math.ceil(measure.textlength(label, font=font))
+    hint = '↑↓←→调塞 · 空格回中'
+    hw = math.ceil(measure.textlength(hint, font=sub_font))
+    pad_x, pad_y = 12, 8
+    w = pad_x * 2 + ball_d + 10 + max(lw, hw)
+    h = max(ball_d + pad_y * 2, 54)
+
+    hi = Image.new('RGBA', (w * s, h * s), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(hi)
+    is_center = (abs(sx) < 0.12 and abs(sy) < 0.12)
+    outline = (105, 221, 179, 235) if is_center else (242, 184, 128, 240)
+    draw.rounded_rectangle((1, 1, w * s - 2, h * s - 2), radius=14 * s,
+                           fill=(14, 28, 25, 236), outline=outline, width=2 * s)
+
+    # Mini white cue ball with crosshair + hit-point dot
+    cx = (pad_x + ball_d / 2) * s
+    cy = (h / 2) * s
+    r = (ball_d / 2 - 2) * s
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(242, 247, 250, 255),
+                 outline=(122, 156, 146, 255), width=2 * s)
+    draw.line((cx - r * 0.65, cy, cx + r * 0.65, cy), fill=(182, 202, 196, 220), width=s)
+    draw.line((cx, cy - r * 0.65, cx, cy + r * 0.65), fill=(182, 202, 196, 220), width=s)
+    dot_x = cx + sx * r * 0.88
+    dot_y = cy - sy * r * 0.88
+    dr = 4.6 * s
+    dot_col = (59, 130, 246, 255) if is_center else (239, 68, 68, 255)
+    draw.ellipse((dot_x - dr, dot_y - dr, dot_x + dr, dot_y + dr),
+                 fill=dot_col, outline=(255, 255, 255, 255), width=round(1.5 * s))
+
+    out = hi.resize((w, h), Image.Resampling.LANCZOS)
+    td = ImageDraw.Draw(out)
+    tx = pad_x + ball_d + 10
+    td.text((tx, h * 0.34), label, font=font, anchor='lm',
+            fill=(105, 221, 179, 255) if is_center else (242, 184, 128, 255))
+    td.text((tx, h * 0.72), hint, font=sub_font, anchor='lm', fill=(154, 182, 174, 220))
+
+    am = max(0.0, min(1.0, float(alpha_mul)))
+    if am < 0.995:
+        out.putalpha(out.getchannel('A').point([round(v * am) for v in range(256)]))
+    return out

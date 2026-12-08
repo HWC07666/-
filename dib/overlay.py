@@ -43,6 +43,7 @@ from .art import (
     round_actions_art,
     round_actions_layout,
     speech_bubble_art,
+    spin_toast_art,
     sticker_bubble_art,
     sticker_danmaku_sprite,
     table_art,
@@ -54,7 +55,7 @@ from .display import dpi_context, monitors, window_dpi
 from .eight_ball import MODE_8BALL_AI, MODE_8BALL_LAN, MODE_8BALL_PVP, MODE_CLASSIC, group_label
 from .shell import ShellDesktop
 from .stickers import decode_sticker_frames
-from .table import MIN_SHOT_CHARGE, BilliardsMotion
+from .table import MIN_SHOT_CHARGE, BilliardsMotion, spin_label, step_spin
 from .wallpaper import primary_wallpaper
 
 BALL_CANVAS = 148
@@ -450,6 +451,11 @@ class BilliardsOverlay:
         self.bubble_visible = {'left': False, 'bottom': False}
         self.bubble_drawn = {'left': 0.0, 'bottom': 0.0}
         self.bubble_anchors_screen = {}
+        self.text_input_focused = False
+        self._spin_key_prev = {}
+        self.spin_toast_until = 0.0
+        self.spin_toast_key = None
+        self.spin_toast_visible = False
         self.placement_frames = {}
         self.white_frame = None
         self.white_texture = None
@@ -833,7 +839,7 @@ class BilliardsOverlay:
     def hide_transient_layers(self):
         """Explicitly hide transient Win32 overlay layers before resetting their cache keys."""
         for part in ('round_actions', 'placement', 'cue', 'guide', 'charge', 'turn_banner',
-                     'bubble_left', 'bubble_bottom'):
+                     'bubble_left', 'bubble_bottom', 'spin_toast'):
             hwnd = self.table_windows.get(part)
             if hwnd:
                 win32gui.ShowWindow(hwnd, win32con.SW_HIDE)
@@ -844,6 +850,8 @@ class BilliardsOverlay:
         self.charge_key = None
         self.turn_banner_key = None
         self.bubble_visible = {'left': False, 'bottom': False}
+        self.spin_toast_visible = False
+        self.spin_toast_key = None
         self.round_action_hover = None
         self.round_action_pressed = None
 
@@ -871,6 +879,7 @@ class BilliardsOverlay:
         else:
             self._apply_pending_requests(now)
             self._pump_lan(now)
+            self._poll_spin_keys(now)
             self.update_pointer(now, screen)
             if self.table.mode == MODE_8BALL_LAN and self.table.lan_role == 'guest':
                 self.table.step_guest_effects(dt)
@@ -888,6 +897,7 @@ class BilliardsOverlay:
         self.draw_turn_banner()
         self.draw_danmaku(dt)
         self.draw_bubbles(now)
+        self.draw_spin_toast(now)
         self.draw_ball_in_hand()
         self.draw_guide()
         self.draw_charge()
@@ -1055,6 +1065,8 @@ class BilliardsOverlay:
             sx, sy = self.spin_requests.get_nowait()
             if self.table.is_local_turn() or self.table.mode != MODE_8BALL_LAN:
                 self.table.set_spin(sx, sy)
+                self.spin_toast_until = now + 1.8
+                self.spin_toast_key = None
 
         lan_changed = False
         new_session = None
@@ -1594,7 +1606,7 @@ class BilliardsOverlay:
         self.position_layer(self.table_windows['pockets'], win32con.HWND_BOTTOM)
         self.position_layer(self.table_windows['rail'], win32con.HWND_BOTTOM)
         for part in ('white', 'placement', 'cue', 'charge', 'turn_banner', 'danmaku',
-                     'bubble_left', 'bubble_bottom', 'round_actions'):
+                     'bubble_left', 'bubble_bottom', 'spin_toast', 'round_actions'):
             if part in self.table_windows:
                 self.position_layer(self.table_windows[part], win32con.HWND_TOP)
 
@@ -1834,6 +1846,81 @@ class BilliardsOverlay:
                 self.bubble_visible[slot] = True
             self.bubble_drawn[slot] = now
 
+    def _poll_spin_keys(self, now):
+        """Allow arrow keys (Up/Down/Left/Right) to adjust cue hit-point and Space to reset to center."""
+        keys = (win32con.VK_UP, win32con.VK_DOWN, win32con.VK_LEFT, win32con.VK_RIGHT, win32con.VK_SPACE)
+        states = {vk: bool(win32api.GetAsyncKeyState(vk) & 0x8000) for vk in keys}
+        prev = self._spin_key_prev
+        self._spin_key_prev = states
+
+        if self.transition is not None or self.hidden or self.text_input_focused:
+            return
+        if self.table is None or self.table.state not in ('ready', 'ball_in_hand'):
+            return
+        if self.table.mode == MODE_8BALL_LAN and not self.table.is_local_turn():
+            return
+
+        # Only react when desktop or our own app (not a text Entry) has keyboard focus.
+        try:
+            fg = win32gui.GetForegroundWindow()
+            if fg:
+                cls = win32gui.GetClassName(fg)
+                pid = win32process.GetWindowThreadProcessId(fg)[1]
+                if cls not in ('Progman', 'WorkerW') and pid != os.getpid():
+                    return
+        except win32gui.error:
+            return
+
+        sx, sy = self.table.spin
+        changed = False
+        if states[win32con.VK_SPACE] and not prev.get(win32con.VK_SPACE, False):
+            sx, sy = 0.0, 0.0
+            changed = True
+        else:
+            dx = (1 if (states[win32con.VK_RIGHT] and not prev.get(win32con.VK_RIGHT, False)) else 0) - (
+                1 if (states[win32con.VK_LEFT] and not prev.get(win32con.VK_LEFT, False)) else 0
+            )
+            dy = (1 if (states[win32con.VK_UP] and not prev.get(win32con.VK_UP, False)) else 0) - (
+                1 if (states[win32con.VK_DOWN] and not prev.get(win32con.VK_DOWN, False)) else 0
+            )
+            if dx != 0 or dy != 0:
+                sx, sy = step_spin(sx, sy, dx, dy)
+                changed = True
+
+        if changed:
+            self.table.set_spin(sx, sy)
+            self.spin_toast_until = now + 1.8
+            self.spin_toast_key = None
+            if self.table.snapshot_sink is not None:
+                self.table.snapshot_sink(self.table.snapshot())
+
+    def draw_spin_toast(self, now):
+        """Show a sleek brief mini cue-ball hit-point indicator on the felt whenever spin is adjusted."""
+        remaining = self.spin_toast_until - now
+        if remaining <= 0 or self.transition is not None or self.hidden or not self.felt_visible:
+            if self.spin_toast_visible and 'spin_toast' in self.table_windows:
+                win32gui.ShowWindow(self.table_windows['spin_toast'], win32con.SW_HIDE)
+                self.spin_toast_visible = False
+                self.spin_toast_key = None
+            return
+        alpha = min(1.0, remaining / 0.35)
+        sx, sy = self.table.spin
+        key = (round(sx, 2), round(sy, 2), round(alpha * 20))
+        if key == self.spin_toast_key:
+            return
+        frame = spin_toast_art(sx, sy, spin_label(sx, sy), alpha_mul=alpha)
+        left, _, right, bottom = self.table.bounds
+        # Place cleanly in the bottom-right span between bottom-middle pocket and bottom-right pocket.
+        cx = left + self.table.width * 0.74
+        ox = round(max(left + 12, min(right - frame.width - 12, cx - frame.width / 2)))
+        oy = round(bottom - frame.height - 14)
+        hwnd = self.table_windows.get('spin_toast') or self.table_window('spin_toast')
+        self.present(hwnd, frame, ox, oy)
+        if not self.spin_toast_visible:
+            self.position_layer(hwnd, win32con.HWND_TOP, win32con.SWP_SHOWWINDOW)
+            self.spin_toast_visible = True
+        self.spin_toast_key = key
+
     def background_luma(self, x, y):
         """Wallpaper brightness (0-255) under a table point, or None without a readable wallpaper."""
         if self.luma_map is None:
@@ -1957,6 +2044,8 @@ class BilliardsOverlay:
         self.turn_banner_key = None
         self.danmaku_visible = False
         self.bubble_visible = {'left': False, 'bottom': False}
+        self.spin_toast_visible = False
+        self.spin_toast_key = None
         self.white_position = None
         self.round_actions_key = None
 

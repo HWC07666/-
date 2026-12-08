@@ -1250,6 +1250,11 @@ class DesktopBilliardsApp:
                 if not self.boss_hidden and not self.runner.overlay.input_suspended:
                     self.update_toolbar()
                 overlay = self.runner.overlay
+                try:
+                    focused = self.root.focus_get()
+                    overlay.text_input_focused = isinstance(focused, (tk.Entry, tk.Text))
+                except (KeyError, tk.TclError):
+                    overlay.text_input_focused = False
                 self._sync_hud(self.round_snapshot)
                 while True:
                     try:
