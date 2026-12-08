@@ -330,7 +330,7 @@ class TablePointer:
         self.cursor = None
         self.over_table = False
 
-    def update(self, game, now, x, y, down, over_table, lan_sender=None):
+    def update(self, game, now, x, y, down, over_table, lan_sender=None, *, online_sim: bool = False):
         self.cursor = (x, y)
         self.over_table = over_table
         if not game.is_local_turn():
@@ -350,6 +350,8 @@ class TablePointer:
                             'nx': (x - left) / max(1.0, float(game.width)),
                             'ny': (y - top) / max(1.0, float(game.height)),
                         })
+                        if online_sim:
+                            game.place_white(x, y)
                 else:
                     game.place_white(x, y)
             elif game.state == 'ready':
@@ -366,16 +368,22 @@ class TablePointer:
                 if over_table:
                     shot_power = max(MIN_SHOT_CHARGE, power)
                     if game.lan_role == 'guest' and lan_sender is not None:
+                        dx, dy = game.aim[0], game.aim[1]
+                        sx, sy = game.spin[0], game.spin[1]
                         lan_sender({
                             'type': 'shoot',
-                            'dx': game.aim[0],
-                            'dy': game.aim[1],
+                            'dx': dx,
+                            'dy': dy,
                             'power': shot_power,
-                            'spin': [game.spin[0], game.spin[1]],
+                            'spin': [sx, sy],
                         })
-                        game.state = 'stroke'
-                        game.charge = 0.0
-                        game.spin = (0.0, 0.0)
+                        if online_sim:
+                            # 0ms client-side prediction: strike & roll locally immediately without waiting 2x RTT!
+                            game.start_guest_shot(dx, dy, shot_power, (sx, sy), shots=game.shots + 1)
+                        else:
+                            game.state = 'stroke'
+                            game.charge = 0.0
+                            game.spin = (0.0, 0.0)
                     else:
                         game.shoot(shot_power, now)
                 else:
@@ -1347,21 +1355,29 @@ class BilliardsOverlay:
             shot_msg = self._pending_guest_shot
             self._pending_guest_shot = None
             self.table.lan_connected = True
-            snap = shot_msg.get('snap')
-            if isinstance(snap, dict):
-                rack_changed = self.table.apply_lan_state(snap, online_sim=is_online, force=True)
-                if rack_changed:
-                    self.rebuild_ball_sprites()
-                    self.hide_transient_layers()
-                    self.pointer = TablePointer()
-            if is_online:
-                self.table.start_guest_shot(
-                    float(shot_msg.get('dx', 1.0)),
-                    float(shot_msg.get('dy', 0.0)),
-                    float(shot_msg.get('power', 0.3)),
-                    shot_msg.get('spin'),
-                    shots=shot_msg.get('shots'),
-                )
+            incoming_shots = shot_msg.get('shots')
+            already_predicted = (
+                is_online
+                and self.table._guest_sim_active
+                and incoming_shots is not None
+                and int(incoming_shots) == self.table._guest_sim_shots
+            )
+            if not already_predicted:
+                snap = shot_msg.get('snap')
+                if isinstance(snap, dict):
+                    rack_changed = self.table.apply_lan_state(snap, online_sim=is_online, force=True)
+                    if rack_changed:
+                        self.rebuild_ball_sprites()
+                        self.hide_transient_layers()
+                        self.pointer = TablePointer()
+                if is_online:
+                    self.table.start_guest_shot(
+                        float(shot_msg.get('dx', 1.0)),
+                        float(shot_msg.get('dy', 0.0)),
+                        float(shot_msg.get('power', 0.3)),
+                        shot_msg.get('spin'),
+                        shots=incoming_shots,
+                    )
         if session.role == 'guest' and getattr(self, '_pending_guest_state', None) is not None:
             msg = self._pending_guest_state
             self._pending_guest_state = None
@@ -1538,7 +1554,8 @@ class BilliardsOverlay:
         self.update_credit_pointer(x, y, down, over_credit)
         self.update_round_action_pointer(x, y, down, on_desktop)
         sender = self.lan_session.send if (self.lan_session is not None and self.lan_session.connected) else None
-        self.pointer.update(self.table, now, x, y, down, on_desktop, lan_sender=sender)
+        is_online = bool(getattr(self.lan_session, 'is_online', False))
+        self.pointer.update(self.table, now, x, y, down, on_desktop, lan_sender=sender, online_sim=is_online)
 
     def update_round_action_pointer(self, x, y, down, on_desktop):
         serial = self.table.round_serial

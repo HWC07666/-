@@ -1,8 +1,8 @@
 {
-    "version":  "0.9.4",
-    "download_url":  "https://github.com/HWC07666/-/releases/download/v0.9.4/MoyuBilliards.exe",
-    "sha256":  "FECD52586ADE7737EC12EB16BE41FFE04834360BF666FF5996DF981D1547230F",
-    "size":  22471460,
+    "version":  "0.9.5",
+    "download_url":  "https://github.com/HWC07666/-/releases/download/v0.9.5/MoyuBilliards.exe",
+    "sha256":  "493230B529529E8F1CAC2F21680F9C4EB03BCF14B6522A0EC2F01A91048AA4B5",
+    "size":  22473395,
     "date":  "2026-12-08",
-    "notes":  "- 大幅优化跨网络「在线联机黑8」流畅度（彻底告别朋友端卡顿瞬移）：改为「出杆指令同步 + 客队本地 60 FPS 物理推演 + 停球权威校准」架构 - 在线房网络流量直降约 90%，彻底避开免费公网中继节点的限流与丢包；观看对手瞄准与拉杆蓄力同步加入 60 FPS 平滑插值"
+    "notes":  "- 在线联机新增「0ms 客队即时出杆与摆球预测」：朋友松开鼠标击球或放置自由球瞬间立刻响应、零等待直接 60 FPS 出杆滚球，彻底消除击球瞬间的卡顿停顿 - 自动去重房主回传的同杆 shot_start 回声，防止画面回弹，停球后无缝完成权威对齐结算"
 }

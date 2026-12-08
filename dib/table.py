@@ -1031,6 +1031,7 @@ class BilliardsMotion:
             self.shots = int(shots)
         self._guest_sim_active = True
         self._guest_sim_shots = int(self.shots)
+        self._guest_sim_elapsed = 0.0
         self._remote_aim_target = None
         self._remote_charge_target = None
 
@@ -1112,6 +1113,7 @@ class BilliardsMotion:
                 self.charge = self._remote_charge_target if abs(diff) < 1e-3 else (self.charge + diff * blend)
 
         if online_sim and self._guest_sim_active:
+            self._guest_sim_elapsed = getattr(self, '_guest_sim_elapsed', 0.0) + dt
             if self.state == 'stroke':
                 self.stroke += dt
                 if self.stroke >= .082:
@@ -1213,17 +1215,20 @@ class BilliardsMotion:
         incoming_shots = int(msg.get('shots', self.shots))
         incoming_serial = int(msg.get('serial', self.round_serial))
 
-        # When Online Guest is running deterministic local 60 FPS physics for the current shot,
-        # ignore stale mid-roll snapshots so high network latency never yanks rolling balls backward!
+        # When Online Guest is running deterministic local 60 FPS physics for the current shot:
+        # 1) Ignore stale in-flight pre-shot packets (incoming_shots < _guest_sim_shots) while Host hasn't processed our shot yet!
+        # 2) Ignore stale mid-roll snapshots for the same shot so network latency never yanks rolling balls backward!
         if (
             online_sim
             and not force
             and self._guest_sim_active
             and incoming_serial == self.round_serial
-            and incoming_shots == self._guest_sim_shots
-            and incoming_state in ('stroke', 'rolling')
+            and getattr(self, '_guest_sim_elapsed', 0.0) < 12.0
         ):
-            return False
+            if incoming_shots < self._guest_sim_shots:
+                return False
+            if incoming_shots == self._guest_sim_shots and incoming_state in ('stroke', 'rolling'):
+                return False
 
         if force or incoming_state not in ('stroke', 'rolling') or incoming_serial != self.round_serial:
             self._guest_sim_active = False

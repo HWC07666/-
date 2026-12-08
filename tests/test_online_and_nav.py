@@ -344,6 +344,7 @@ class OnlineAndNavTests(unittest.TestCase):
         guest_t.lan_role = 'guest'
         guest_t.lan_local_player = 1
         guest_t.lan_match_started = True
+        guest_t.lan_connected = True
 
         # Sync initial rack & aim straight into the rack for a lively break shot
         guest_t.apply_lan_state(host_t.export_lan_state(), online_sim=True, force=True)
@@ -407,6 +408,31 @@ class OnlineAndNavTests(unittest.TestCase):
             guest_t.step_guest_effects(1 / 60, online_sim=True)
         self.assertGreater(guest_t.charge, 0.78)
         self.assertGreater(guest_t.aim[1], 0.95)
+
+        # Verify 0ms Guest client-side shot prediction ignores stale in-flight pre-shot ready packets
+        from dib.overlay import TablePointer
+        guest_t.rules.current_player = 1  # Guest's turn
+        guest_t.state = 'ready'
+        guest_t.shots = 1
+        sent = []
+        ptr = TablePointer()
+        ptr.was_down = False
+        ptr.update(guest_t, 5.0, 500, 360, True, True, lan_sender=sent.append, online_sim=True)
+        ptr.update(guest_t, 5.4, 500, 360, False, True, lan_sender=sent.append, online_sim=True)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]['type'], 'shoot')
+        self.assertTrue(guest_t._guest_sim_active)
+        self.assertEqual(guest_t._guest_sim_shots, 2)
+        self.assertEqual(guest_t.state, 'stroke')
+
+        # In-flight pre-shot state (shots=1, state='ready') from Host MUST NOT snap Guest back!
+        inflight_preshot = host_t.export_lan_state()
+        inflight_preshot['state'] = 'ready'
+        inflight_preshot['shots'] = 1
+        inflight_preshot['serial'] = guest_t.round_serial
+        guest_t.apply_lan_state(inflight_preshot, online_sim=True)
+        self.assertTrue(guest_t._guest_sim_active)
+        self.assertEqual(guest_t.state, 'stroke')
 
 
 if __name__ == '__main__':
