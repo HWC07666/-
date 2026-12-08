@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import io
 import math
+import random
 from functools import lru_cache
 from pathlib import Path
 
@@ -12,6 +13,24 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
 DEFAULT_AVATAR = 'preset:billiard8'
 AI_AVATAR = 'preset:ai'
 EMPTY_AVATAR = 'preset:empty'
+
+POSITIVE_ADJECTIVES: tuple[str, ...] = (
+    '阳光', '元气', '锦鲤', '幸运', '开心', '向阳', '星光', '明朗',
+    '逐风', '顺遂', '暖阳', '清风', '满电', '喜悦', '飞扬', '灿烂',
+)
+POSITIVE_NOUNS: tuple[str, ...] = (
+    '一杆清', '准星侠', '清台王', '球桌星', '好运杆', '台球手',
+    '小太阳', '稳赢侠', '追光者', '连进王', '好手气', '顺风杆',
+)
+
+
+def random_positive_nickname(exclude: str = '') -> str:
+    """Generate an upbeat, positive-energy Chinese billiard nickname (never reads OS username)."""
+    for _ in range(12):
+        candidate = random.choice(POSITIVE_ADJECTIVES) + random.choice(POSITIVE_NOUNS)
+        if candidate != exclude:
+            return candidate
+    return '阳光一杆清'
 
 MAX_CUSTOM_AVATAR_BYTES = 18000  # Keep LAN JSON frames lightweight (~3-8 KB typical).
 

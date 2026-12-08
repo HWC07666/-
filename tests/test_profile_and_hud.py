@@ -17,6 +17,7 @@ from dib.profile import (
     EMPTY_AVATAR,
     PRESET_AVATARS,
     encode_avatar_image,
+    random_positive_nickname,
     render_avatar,
     sanitize_avatar,
 )
@@ -52,6 +53,16 @@ class ProfileAndHudTests(unittest.TestCase):
         self.assertEqual(rendered.size, (44, 44))
         self.assertEqual(rendered.mode, 'RGB')
         self.assertEqual(sanitize_avatar('invalid:xyz'), DEFAULT_AVATAR)
+
+        # Random positive nickname generator must never leak OS USERNAME
+        import os
+        os_user = os.environ.get('USERNAME', '')
+        names = {random_positive_nickname() for _ in range(15)}
+        self.assertGreaterEqual(len(names), 3)
+        for nm in names:
+            self.assertGreaterEqual(len(nm), 4)
+            if os_user:
+                self.assertNotEqual(nm, os_user)
 
     def test_speech_bubble_art_directions_and_animation(self):
         up_img, ux, uy = speech_bubble_art('小明', '漂亮的一杆！', SELF_GREEN, direction='up', scale_progress=1.0)

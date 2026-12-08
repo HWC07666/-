@@ -1,8 +1,8 @@
 {
-    "version":  "0.8.1",
-    "download_url":  "https://github.com/HWC07666/-/releases/download/v0.8.1/MoyuBilliards.exe",
-    "sha256":  "84178C9640CD34DF01159352BDBBA21E0A2416B6C811AFB51B3392A4384B7A01",
-    "size":  22416738,
+    "version":  "0.8.2",
+    "download_url":  "https://github.com/HWC07666/-/releases/download/v0.8.2/MoyuBilliards.exe",
+    "sha256":  "6B4F51E8AEAB0D7390E1601F63E71C6F3F15EA322F4FF87F182E74B7E27FC837",
+    "size":  22419407,
     "date":  "2026-12-08",
-    "notes":  "- 新增键盘方向键调节母球击打点位：方向键 ↑↓←→ 快速调节高/低杆与左/右塞（如中杆按上→高杆，再按左→高杆+左塞），按空格键一键回归中杆，并带实时击打点指示浮窗 - 保留待机栏直接摸鱼、房间大厅聊天与表情包一键收藏、顶部任务栏固定/自动隐藏设置与 F12 老板键"
+    "notes":  "- 修复自动更新覆盖原文件后因 PyInstaller 环境变量继承导致未自动重新启动的问题，现在原地覆盖后立刻自动打开新版 - 更新窗口新增显示当前原地覆盖的文件路径，更新位置一目了然 - 首次打开改为随机生成正能量昵称（不再读取电脑系统用户名），并支持点击「🎲 换一个」随机切换"
 }

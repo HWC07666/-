@@ -8,6 +8,7 @@ from pathlib import Path
 from dib import config
 from dib.autoupdate import (
     LanUpdateServer,
+    _clean_pyinstaller_env,
     build_replace_script,
     check_for_update,
     download_update_exe,
@@ -93,14 +94,30 @@ class AutoUpdateTests(unittest.TestCase):
 
     def test_replace_script_preserves_chinese_exe_path(self):
         script = build_replace_script(
-            Path(r'C:\Temp\moyu-update-0.5.1.exe'),
-            Path(r'C:\Users\HWC\Desktop\摸鱼台球.exe'),
+            Path(r'C:\Temp\moyu-update-0.8.2.exe'),
+            Path(r'D:\Downloads\摸鱼台球.exe'),
             12345,
+            parent_pid=12340,
         )
         self.assertIn('摸鱼台球.exe', script)
         self.assertIn('$oldPid = 12345', script)
+        self.assertIn('$parentPid = 12340', script)
+        self.assertIn('_PYI_*', script)
+        self.assertIn('PYINSTALLER_RESET_ENVIRONMENT', script)
         self.assertIn('Copy-Item -LiteralPath $src -Destination $dst -Force', script)
-        self.assertIn('Start-Process -FilePath $dst', script)
+        self.assertIn('Start-Process -FilePath $dst -WorkingDirectory $workDir', script)
+
+        import os
+        os.environ['_PYI_APPLICATION_HOME_DIR'] = r'C:\Fake\_MEI1234'
+        os.environ['_MEIPASS2'] = r'C:\Fake\_MEI1234'
+        try:
+            cleaned = _clean_pyinstaller_env()
+            self.assertNotIn('_PYI_APPLICATION_HOME_DIR', cleaned)
+            self.assertNotIn('_MEIPASS2', cleaned)
+            self.assertEqual(cleaned.get('PYINSTALLER_RESET_ENVIRONMENT'), '1')
+        finally:
+            os.environ.pop('_PYI_APPLICATION_HOME_DIR', None)
+            os.environ.pop('_MEIPASS2', None)
 
     def test_three_tier_github_cdn_mirror_expansion_and_api_parse(self):
         self.assertEqual(config.GITHUB_OWNER, 'HWC07666')

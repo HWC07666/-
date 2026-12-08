@@ -37,8 +37,9 @@ GITHUB_MIRROR_PREFIXES = (
 )
 
 RELEASE_NOTES_CURRENT = (
-    '- 新增键盘方向键调节母球击打点位：方向键 ↑↓←→ 快速调节高/低杆与左/右塞（如中杆按上→高杆，再按左→高杆+左塞），按空格键一键回归中杆，并带实时击打点指示浮窗\n'
-    '- 保留待机栏直接摸鱼、房间大厅聊天与表情包一键收藏、顶部任务栏固定/自动隐藏设置与 F12 老板键'
+    '- 修复自动更新覆盖原文件后因 PyInstaller 环境变量继承导致未自动重新启动的问题，现在原地覆盖后立刻自动打开新版\n'
+    '- 更新窗口新增显示当前原地覆盖的文件路径，更新位置一目了然\n'
+    '- 首次打开改为随机生成正能量昵称（不再读取电脑系统用户名），并支持点击「🎲 换一个」随机切换'
 )
 
 
@@ -649,34 +650,61 @@ def download_update_exe(
     raise last_error
 
 
-def build_replace_script(new_exe: Path, target_exe: Path, old_pid: int) -> str:
-    """Generate a UTF-8 PowerShell script that waits for old_pid, overwrites target_exe, and relaunches."""
-    src = str(new_exe).replace("'", "''")
-    dst = str(target_exe).replace("'", "''")
+def _clean_pyinstaller_env() -> dict[str, str]:
+    """Return a copy of ``os.environ`` stripped of PyInstaller one-file runtime variables."""
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith('_PYI_') and not k.startswith('_MEIPASS')
+    }
+    env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+    return env
+
+
+def build_replace_script(new_exe: Path, target_exe: Path, old_pid: int, parent_pid: int = 0) -> str:
+    """Generate a UTF-8 PowerShell script that waits for old processes, overwrites target_exe in place,
+    clears PyInstaller bootloader env vars, and cleanly relaunches the updated EXE.
+    """
+    src = str(Path(new_exe).resolve()).replace("'", "''")
+    dst = str(Path(target_exe).resolve()).replace("'", "''")
+    log_path = str((runtime_directory() / 'update-apply.log').resolve()).replace("'", "''")
     return (
         "$ErrorActionPreference = 'SilentlyContinue'\n"
         f"$oldPid = {int(old_pid)}\n"
+        f"$parentPid = {int(parent_pid)}\n"
         f"$src = '{src}'\n"
         f"$dst = '{dst}'\n"
+        f"$log = '{log_path}'\n"
+        "function Write-UpdLog($msg) { Add-Content -LiteralPath $log -Value \"$(Get-Date -Format 'HH:mm:ss') $msg\" -Encoding UTF8 }\n"
+        "Write-UpdLog \"start oldPid=$oldPid parentPid=$parentPid dst=$dst\"\n"
+        "Get-ChildItem env: | Where-Object { $_.Name -like '_PYI_*' -or $_.Name -like '_MEIPASS*' } | Remove-Item -ErrorAction SilentlyContinue\n"
+        "$env:PYINSTALLER_RESET_ENVIRONMENT = '1'\n"
         "for ($i = 0; $i -lt 50; $i++) {\n"
-        "    if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { break }\n"
+        "    $alive1 = Get-Process -Id $oldPid -ErrorAction SilentlyContinue\n"
+        "    $alive2 = if ($parentPid -gt 0 -and $parentPid -ne $oldPid) { Get-Process -Id $parentPid -ErrorAction SilentlyContinue } else { $null }\n"
+        "    if (-not $alive1 -and -not $alive2) { break }\n"
         "    Start-Sleep -Milliseconds 300\n"
         "}\n"
-        "Start-Sleep -Milliseconds 400\n"
+        "Start-Sleep -Milliseconds 350\n"
         "$copied = $false\n"
-        "for ($j = 0; $j -lt 20; $j++) {\n"
+        "for ($j = 0; $j -lt 30; $j++) {\n"
         "    try {\n"
         "        Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\n"
         "        $copied = $true\n"
         "        break\n"
         "    } catch {\n"
-        "        Start-Sleep -Milliseconds 400\n"
+        "        Start-Sleep -Milliseconds 350\n"
         "    }\n"
         "}\n"
         "if ($copied) {\n"
+        "    Write-UpdLog 'copied ok'\n"
         "    & icacls.exe $dst /setintegritylevel M | Out-Null\n"
         "    Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\n"
-        "    Start-Process -FilePath $dst\n"
+        "    $workDir = Split-Path -Parent $dst\n"
+        "    Start-Sleep -Milliseconds 250\n"
+        "    Start-Process -FilePath $dst -WorkingDirectory $workDir\n"
+        "    Write-UpdLog 'relaunched ok'\n"
+        "} else {\n"
+        "    Write-UpdLog 'copy failed after retries'\n"
         "}\n"
         "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue\n"
     )
@@ -687,16 +715,22 @@ def spawn_replace_and_restart(new_exe: Path, target_exe: Path | None = None, old
     if target_exe is None:
         if not getattr(sys, 'frozen', False):
             raise RuntimeError('当前为源码运行模式，无法覆盖 Python 解释器；请直接使用打包后的 摸鱼台球.exe。')
-        target_exe = Path(sys.executable)
+        target_exe = Path(sys.executable).resolve()
     pid = os.getpid() if old_pid is None else int(old_pid)
+    # In PyInstaller --onefile mode, the parent bootloader holds the lock on target_exe until child exits.
+    parent_pid = os.getppid() if (old_pid is None and getattr(sys, 'frozen', False)) else 0
     script_path = runtime_directory() / f'apply_update_{pid}.ps1'
-    script_path.write_text(build_replace_script(Path(new_exe), Path(target_exe), pid), encoding='utf-8-sig')
+    script_path.write_text(
+        build_replace_script(Path(new_exe), Path(target_exe), pid, parent_pid=parent_pid),
+        encoding='utf-8-sig',
+    )
     subprocess.Popen(
         ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
          '-File', str(script_path)],
+        env=_clean_pyinstaller_env(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS,
+        creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
     )
     return script_path

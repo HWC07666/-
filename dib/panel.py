@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -26,6 +27,7 @@ from .profile import (
     PRESET_AVATARS,
     avatar_photo,
     load_avatar_from_file,
+    random_positive_nickname,
     sanitize_avatar,
 )
 from .release_notes import note_blocks
@@ -1109,7 +1111,7 @@ def ask_profile(
 
     Returns ``(nickname, avatar_token)``, or ``None`` if cancelled when ``first_time=False``.
     """
-    default_name = (initial_name or os.environ.get('USERNAME', '') or '桌球高手').strip()[:16] or '桌球高手'
+    default_name = (initial_name or '').strip()[:16] or random_positive_nickname()
     state = {
         'name': default_name,
         'avatar': sanitize_avatar(initial_avatar),
@@ -1145,10 +1147,17 @@ def ask_profile(
     right_col = tk.Frame(top_card, bg=CARD)
     right_col.pack(side='left', fill='both', expand=True)
     tk.Label(right_col, text='你的昵称（最多 16 字）', font=(FONT, 8), fg=MUTED, bg=CARD).pack(anchor='w', pady=(0, 4))
+    name_row = tk.Frame(right_col, bg=CARD)
+    name_row.pack(fill='x', pady=(0, 8))
     name_var = tk.StringVar(dialog, value=default_name)
-    entry = tk.Entry(right_col, textvariable=name_var, font=(FONT, 11, 'bold'), bg=BG, fg=SELF_COLOR,
-                     insertbackground=SELF_COLOR, relief='flat', bd=6, width=22)
-    entry.pack(fill='x', pady=(0, 8))
+    entry = tk.Entry(name_row, textvariable=name_var, font=(FONT, 11, 'bold'), bg=BG, fg=SELF_COLOR,
+                     insertbackground=SELF_COLOR, relief='flat', bd=6, width=18)
+    entry.pack(side='left', fill='x', expand=True)
+
+    def reroll_name():
+        name_var.set(random_positive_nickname(exclude=name_var.get().strip()))
+
+    Pill(name_row, '🎲 换一个', reroll_name, 'soft', padx=8, pady=5, font_size=8).pack(side='left', padx=(6, 0))
 
     upload_row = tk.Frame(right_col, bg=CARD)
     upload_row.pack(fill='x')
@@ -1472,6 +1481,9 @@ class AutoUpdateDialog:
         self.progress_var = tk.StringVar(self.top, value='')
         tk.Label(info_card, textvariable=self.progress_var, font=(FONT, 8), fg=MUTED, bg=CARD,
                  anchor='w').pack(fill='x')
+        target_path_txt = sys.executable if getattr(sys, 'frozen', False) else '当前运行的 摸鱼台球.exe 原位置'
+        tk.Label(info_card, text=f'原地覆盖位置：{target_path_txt}', font=(FONT, 8), fg='#769c92', bg=CARD,
+                 wraplength=430, justify='left', anchor='w').pack(fill='x', pady=(4, 0))
 
         btn_row = tk.Frame(info_card, bg=CARD)
         btn_row.pack(fill='x', pady=(8, 0))

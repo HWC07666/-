@@ -46,7 +46,7 @@ from .panel import (
     show_update_dialog,
 )
 from .paths import runtime_directory
-from .profile import AI_AVATAR, DEFAULT_AVATAR, EMPTY_AVATAR, sanitize_avatar
+from .profile import AI_AVATAR, DEFAULT_AVATAR, EMPTY_AVATAR, random_positive_nickname, sanitize_avatar
 from .leaderboard import LeaderboardDialog
 from .rank import RankApi, RankController, RankSettings, average_seconds, data_directory
 from .runner import BilliardsRunner
@@ -150,7 +150,7 @@ class DesktopBilliardsApp:
         saved_mode = self.settings.get('mode', MODE_8BALL_AI)
         self.mode = saved_mode if saved_mode in MODES else MODE_8BALL_AI
         saved_nick = str(self.settings.get('nickname', '') or '').strip()[:16]
-        self.nickname = saved_nick or (os.environ.get('USERNAME', '') or '桌球高手').strip()[:16] or '桌球高手'
+        self.nickname = saved_nick or random_positive_nickname()
         self.avatar = sanitize_avatar(self.settings.get('avatar', DEFAULT_AVATAR))
         self.profile_initialized = bool(self.settings.get('profile_initialized', False))
         self.boss_key = normalize_boss_key(self.settings.get('boss_key'))
