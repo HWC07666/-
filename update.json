@@ -1,8 +1,8 @@
 {
-    "version":  "0.9.2",
-    "download_url":  "https://github.com/HWC07666/-/releases/download/v0.9.2/MoyuBilliards.exe",
-    "sha256":  "3EB2841B26FEE549B3098D5A602FDDB32BC062DBE5FE40C882CA3C6B662CFFC6",
-    "size":  22466230,
+    "version":  "0.9.3",
+    "download_url":  "https://github.com/HWC07666/-/releases/download/v0.9.3/MoyuBilliards.exe",
+    "sha256":  "FE63F4A654099B0C034D5288BEB50F6E534D8184F5834CC236C13A9DB9962BB0",
+    "size":  22467329,
     "date":  "2026-12-08",
-    "notes":  "- 动图表情包全面升级至最高 60 帧 / 真 60 FPS（16ms 帧间隔）全彩透明动态 WebP 引擎，体积比 GIF 小 5 倍且无色带锯齿 - 开启 Windows 1ms 高精度帧定时器（timeBeginPeriod），解决默认 15.6ms 系统时钟导致的台球动画与动图掉帧问题，整体丝滑稳 60 FPS - 微信动图录屏采集同步升级至 60 帧高帧率录制，重新导入/录制动图即可享受丝滑 60 帧效果 - 优化在线更新检测穿透镜像缓存，发版后秒级响应"
+    "notes":  "- 修复关键 Bug：Pillow 读取动态 WebP 帧时长时返回空值导致 50 FPS QQ 表情被误降速为 30 FPS（慢放 60%）的问题！现在直接解析 WebP ANMF 原始帧头，1:1 精准还原 QQ 原版 50–60 FPS 丝滑倍速 - 表情包窗口与聊天记录动图预览升级为真实时钟同步播放，彻底消除慢放拖沓感 - 动图最大分辨率提升至 112px，与牌桌气泡 1:1 清晰匹配"
 }

@@ -28,7 +28,7 @@ def _flatten_to_photo(img: Image.Image, master, bg_hex: str) -> ImageTk.PhotoIma
 
 
 class AnimatedImageLabel(tk.Label):
-    """Tk Label that plays multi-frame GIF stickers smoothly with lazy PhotoImage creation."""
+    """Tk Label that plays multi-frame WebP/GIF stickers at exact wall-clock speed without timer drift."""
 
     def __init__(self, parent, b64: str, max_size: int, bg_hex: str, **kwargs):
         super().__init__(parent, bg=bg_hex, bd=0, **kwargs)
@@ -36,6 +36,8 @@ class AnimatedImageLabel(tk.Label):
         self._raw_frames: list[Image.Image] = []
         self._photos: list[ImageTk.PhotoImage | None] = []
         self._durations: list[int] = []
+        self._total_ms = 1
+        self._started = time.perf_counter()
         self._index = 0
         self._job = None
         try:
@@ -43,6 +45,7 @@ class AnimatedImageLabel(tk.Label):
             self._raw_frames = list(frames)
             self._photos = [None] * len(frames)
             self._durations = list(durations)
+            self._total_ms = max(1, sum(self._durations))
         except Exception:
             self._raw_frames = []
             self._photos = []
@@ -51,6 +54,7 @@ class AnimatedImageLabel(tk.Label):
             if photo0 is not None:
                 self.configure(image=photo0)
             if len(self._raw_frames) > 1:
+                self._started = time.perf_counter()
                 self._schedule()
         self.bind('<Destroy>', self._on_destroy, add='+')
 
@@ -66,8 +70,8 @@ class AnimatedImageLabel(tk.Label):
     def _schedule(self):
         if not self._raw_frames or len(self._raw_frames) <= 1:
             return
-        dur = self._durations[self._index] if self._index < len(self._durations) else 33
-        self._job = self.after(max(16, dur), self._next_frame)
+        dur = self._durations[self._index] if self._index < len(self._durations) else 20
+        self._job = self.after(max(16, min(dur, 40)), self._next_frame)
 
     def _next_frame(self):
         self._job = None
@@ -76,10 +80,19 @@ class AnimatedImageLabel(tk.Label):
         if not self.winfo_ismapped():
             self._job = self.after(250, self._next_frame)
             return
-        self._index = (self._index + 1) % len(self._raw_frames)
-        photo = self._photo_at(self._index)
-        if photo is not None:
-            self.configure(image=photo)
+        elapsed_ms = int((time.perf_counter() - self._started) * 1000) % self._total_ms
+        acc = 0
+        target = 0
+        for idx, dur in enumerate(self._durations):
+            acc += dur
+            if elapsed_ms < acc:
+                target = idx
+                break
+        if target != self._index:
+            self._index = target
+            photo = self._photo_at(self._index)
+            if photo is not None:
+                self.configure(image=photo)
         self._schedule()
 
     def _on_destroy(self, event=None):

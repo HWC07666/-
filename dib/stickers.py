@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import re
+import struct
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ except ImportError:  # pragma: no cover
     win32clipboard = None
 
 MAX_STATIC_DIM = 128
-MAX_GIF_DIM = 96
+MAX_GIF_DIM = 112
 MAX_GIF_FRAMES = 60
 MAX_STATIC_BYTES = 45_000
 MAX_GIF_BYTES = 260_000
@@ -223,7 +224,28 @@ def _encode_animated_sequence(raw_frames: list[tuple[Image.Image, int]]) -> tupl
     return sid, 'webp', base64.b64encode(data).decode('ascii')
 
 
-def encode_sticker_image(img: Image.Image) -> tuple[str, str, str]:
+def _parse_webp_durations(raw: bytes) -> list[int]:
+    """Read exact per-frame millisecond durations from WebP RIFF/ANMF chunks.
+
+    Pillow's WebPImagePlugin often omits ``duration`` from ``frame.info`` during iteration,
+    so reading the RIFF ANMF header directly guarantees exact 1:1 playback timing (e.g. 20ms = 50 FPS).
+    """
+    if len(raw) < 12 or raw[:4] != b'RIFF' or raw[8:12] != b'WEBP':
+        return []
+    durs: list[int] = []
+    pos = 12
+    total = len(raw)
+    while pos + 8 <= total:
+        tag = raw[pos:pos + 4]
+        sz = struct.unpack('<I', raw[pos + 4:pos + 8])[0]
+        if tag == b'ANMF' and pos + 8 + 15 <= total:
+            ms = int.from_bytes(raw[pos + 8 + 12:pos + 8 + 15], 'little')
+            durs.append(ms)
+        pos += 8 + sz + (sz & 1)
+    return durs
+
+
+def encode_sticker_image(img: Image.Image, *, known_durations: list[int] | None = None) -> tuple[str, str, str]:
     """Encode a PIL Image (static or animated GIF/WebP up to 60 frames / 60 FPS) into ``(sticker_id, fmt, b64)``."""
     n_frames = int(getattr(img, 'n_frames', 1) or 1)
     is_animated = bool(getattr(img, 'is_animated', False) and n_frames > 1)
@@ -232,9 +254,13 @@ def encode_sticker_image(img: Image.Image) -> tuple[str, str, str]:
         # Read all frames sequentially so Pillow composites delta frames properly,
         # preserving original 60 FPS (16ms) frame timing up to MAX_GIF_FRAMES (60).
         all_frames: list[tuple[Image.Image, int]] = []
-        for frame in ImageSequence.Iterator(img):
-            dur = int(frame.info.get('duration', 33) or 33)
-            dur = max(16, min(250, dur))
+        for idx, frame in enumerate(ImageSequence.Iterator(img)):
+            raw_dur = (
+                known_durations[idx]
+                if (known_durations and idx < len(known_durations) and known_durations[idx] > 0)
+                else (frame.info.get('duration') or img.info.get('duration') or 33)
+            )
+            dur = max(16, min(250, int(raw_dur)))
             all_frames.append((frame.convert('RGBA'), dur))
             if len(all_frames) >= 240:
                 break
@@ -304,13 +330,14 @@ def encode_sticker_image(img: Image.Image) -> tuple[str, str, str]:
 
 
 def encode_sticker_file(path: str | Path) -> tuple[str, str, str]:
-    with Image.open(path) as img:
-        return encode_sticker_image(img)
+    raw = Path(path).read_bytes()
+    return encode_sticker_bytes(raw)
 
 
 def encode_sticker_bytes(raw: bytes) -> tuple[str, str, str]:
+    webp_durs = _parse_webp_durations(raw)
     with Image.open(io.BytesIO(raw)) as img:
-        return encode_sticker_image(img)
+        return encode_sticker_image(img, known_durations=webp_durs or None)
 
 
 def _frames_similar(a: Image.Image, b: Image.Image) -> bool:
@@ -487,6 +514,7 @@ def import_from_clipboard() -> list[tuple[str, str, str]]:
 def decode_sticker_frames(b64: str, max_size: int = 112) -> tuple[tuple[Image.Image, ...], tuple[int, ...]]:
     """Decode a base64 sticker into ``(rgba_frames, durations_ms)`` resized to fit ``max_size``."""
     raw = base64.b64decode(b64.encode('ascii'), validate=True)
+    webp_durs = _parse_webp_durations(raw)
     frames: list[Image.Image] = []
     durations: list[int] = []
     with Image.open(io.BytesIO(raw)) as img:
@@ -499,7 +527,12 @@ def decode_sticker_frames(b64: str, max_size: int = 112) -> tuple[tuple[Image.Im
                 tw, th = _fit_size(rgba.width, rgba.height, max_size)
                 if (tw, th) != rgba.size:
                     rgba = rgba.resize((tw, th), Image.Resampling.BILINEAR)
-                dur = max(16, min(260, int(fr.info.get('duration', 33) or 33)))
+                raw_dur = (
+                    webp_durs[idx]
+                    if (webp_durs and idx < len(webp_durs) and webp_durs[idx] > 0)
+                    else (fr.info.get('duration') or img.info.get('duration') or 33)
+                )
+                dur = max(16, min(260, int(raw_dur)))
                 frames.append(rgba)
                 durations.append(dur)
         else:
