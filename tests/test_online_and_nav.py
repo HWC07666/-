@@ -669,6 +669,95 @@ class OnlineAndNavTests(unittest.TestCase):
             scanner.close()
             broker.close()
 
+    def test_online_guest_direct_chat_0ms_echo_dedup_and_aim_sync(self):
+        """Guest chat appears in Guest inbox at 0ms, reaches Host in 1 hop on _topic_chat with zero duplicates,
+        and lightweight aim_sync smoothly steers Guest's opponent cue without full state snapshots.
+        """
+        from dib.table import BilliardsMotion
+
+        broker = _MiniLoopbackMqttBroker()
+        relay = f'127.0.0.1:{broker.port}'
+        host = OnlineSession('host', room='直连聊天测试', nickname='房主A', relay_spec=relay)
+        guest = OnlineSession('guest', nickname='客队B', relay_spec=relay)
+        try:
+            host.start_host()
+            guest.connect_guest(host.room_code, timeout=3.0)
+            self.assertTrue(guest._peer_chat_v2)
+            # Drain handshake messages
+            time.sleep(0.1)
+            host.drain()
+            guest.drain()
+
+            # Guest sends chat -> 0ms immediate local echo in Guest inbox BEFORE broker roundtrip!
+            self.assertTrue(guest.send_danmaku('秒发不卡顿！'))
+            g_immediate = [m for m in guest.drain() if m.get('type') == 'danmaku']
+            self.assertEqual(len(g_immediate), 1)
+            self.assertEqual(g_immediate[0]['text'], '秒发不卡顿！')
+
+            # Host receives it in 1 hop on _topic_chat; Guest gets ZERO duplicate back!
+            h_got = []
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                h_got.extend(m for m in host.drain() if m.get('type') == 'danmaku')
+                if h_got:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(h_got), 1)
+            self.assertEqual(h_got[0]['text'], '秒发不卡顿！')
+            time.sleep(0.15)
+            g_dup = [m for m in guest.drain() if m.get('type') == 'danmaku']
+            self.assertEqual(g_dup, [])
+
+            # Verify lightweight aim_sync packet updates Guest opponent aim target
+            gt = BilliardsMotion((0, 0, 1280, 720), [(40, 40)] * 15, mode=MODE_8BALL_LAN)
+            gt.lan_role = 'guest'; gt.lan_local_player = 1; gt.lan_match_started = True; gt.lan_connected = True
+            gt.rules.current_player = 0
+            gt.apply_lan_aim_sync({'type': 'aim_sync', 'aim': [0.0, 1.0], 'charge': 0.72, 'spin': [0.3, -0.2]})
+            self.assertIsNotNone(gt._remote_aim_target)
+            self.assertAlmostEqual(gt._remote_aim_target[1], 1.0, places=3)
+            self.assertAlmostEqual(gt._remote_charge_target, 0.72, places=3)
+        finally:
+            guest.close()
+            host.close()
+            broker.close()
+
+    def test_boss_hotkey_lsb_quick_tap_and_toolbar_button(self):
+        """Hotkeys.poll_fallback must catch quick F12 taps via LSB (0x0001) even when released before poll."""
+        from unittest.mock import patch
+        from dib.hotkeys import Hotkeys
+        from dib.panel import MainPanel
+
+        hk = Hotkeys(config.HIDE_HOTKEY_VK, 0)
+        try:
+            hk.registered.discard(config.HIDE_HOTKEY_ID)
+            # Simulate a fast F12 tap that already released before poll (0x0001 set, 0x8000 clear)
+            def fake_key_state(vk):
+                return 0x0001 if vk == config.HIDE_HOTKEY_VK else 0
+
+            with patch('dib.hotkeys.win32api.GetAsyncKeyState', side_effect=fake_key_state):
+                hk.poll_fallback()
+            self.assertEqual(hk.pending.get_nowait(), config.HIDE_HOTKEY_ID)
+        finally:
+            hk.close()
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            toggled = []
+            cbs = {k: (lambda: None) for k in (
+                'cycle_mode', 'leave_or_switch', 'open_moyu', 'open_settings',
+                'set_spin', 'restart', 'toggle_guide', 'toggle_rank',
+                'check_updates', 'quit', 'toggle_felt', 'leaderboard', 'white_ball',
+            )}
+            cbs['toggle_boss_hide'] = lambda: toggled.append(True)
+            panel = MainPanel(root, config.VERSION, cbs, config.CREDIT)
+            self.assertIn('boss', panel.pills)
+            panel.pills['boss'].command()
+            self.assertEqual(toggled, [True])
+        finally:
+            root.destroy()
+            gc.collect()
+
 
 if __name__ == '__main__':
     unittest.main()

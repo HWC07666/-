@@ -1814,6 +1814,31 @@ class BilliardsMotion:
                 self.snapshot_sink(self.snapshot())
         return rack_changed
 
+    def apply_lan_aim_sync(self, msg: dict):
+        """Apply a tiny 75-byte Host ``aim_sync`` packet onto Guest while balls are stationary."""
+        if not self.is_eight_ball or self.rules is None:
+            return
+        if self._guest_sim_active or self.state != 'ready':
+            return
+        # Never overwrite Guest's own live aim while Guest is actively aiming.
+        if (
+            self.lan_role == 'guest'
+            and self.lan_match_started
+            and self.lan_local_player is not None
+            and self.rules.current_player == self.lan_local_player
+        ):
+            return
+        aim = msg.get('aim')
+        if isinstance(aim, list) and len(aim) == 2:
+            length = math.hypot(float(aim[0]), float(aim[1]))
+            if length > 1e-6:
+                self._remote_aim_target = self.host_aim_to_screen_aim(float(aim[0]) / length, float(aim[1]) / length)
+        if 'charge' in msg:
+            self._remote_charge_target = max(0.0, min(1.0, float(msg.get('charge', 0.0))))
+        spin = msg.get('spin')
+        if isinstance(spin, list) and len(spin) == 2:
+            self.spin = clamp_spin(float(spin[0]), float(spin[1]))
+
     def apply_remote_aim(self, dx: float, dy: float, charge: float, spin=None, *, player_index: int = 1):
         """Host applies a seated remote player's live aim, charge, and spin preview."""
         if self.mode != MODE_8BALL_LAN or not self.lan_match_started or self.rules is None:

@@ -887,7 +887,11 @@ class BilliardsOverlay:
             self.monitor_checked = now
             if monitors() != self.monitor_state:
                 raise RuntimeError('屏幕布局或 DPI 缩放变化，已恢复桌面，请重新开始。')
-        if self.transition is None and self.want_hidden != self.hidden:
+        if self.want_hidden != self.hidden:
+            if self.want_hidden and self.transition is not None:
+                # Boss key must hide immediately even during the intro rack fly-in animation!
+                self.transition = None
+                self.drawn = [None] * len(self.items)
             self.set_hidden(self.want_hidden, now)
         if self.hidden:
             return  # the real desktop is showing: draw and simulate nothing
@@ -1341,6 +1345,8 @@ class BilliardsOverlay:
                 elif kind == 'shot_start':
                     self._pending_guest_shot = msg
                     self._pending_guest_state = None
+                elif kind == 'aim_sync':
+                    self.table.apply_lan_aim_sync(msg)
                 elif kind == 'state':
                     latest_state = msg
                 elif kind in ('_disconnected', 'bye', 'busy'):
@@ -1445,20 +1451,31 @@ class BilliardsOverlay:
                     self.last_lan_sync = now
                 return
 
-            # 4) While aiming / idle: only send when aim/charge/spin/white actually moves (<= 8 Hz), else 0.5 Hz keepalive
+            # 4) While aiming / idle: send ultra-lightweight 75-byte aim_sync when cue moves (<= 8 Hz),
+            # and full state only when white ball moved or every 3.0s as idle keepalive (97% less traffic!)
             aim_sig = (
                 round(self.table.aim[0], 3),
                 round(self.table.aim[1], 3),
                 round(self.table.charge, 2),
                 round(self.table.spin[0], 2),
                 round(self.table.spin[1], 2),
-                round(self.table.white.x),
-                round(self.table.white.y),
             )
-            moved = (aim_sig != self.last_lan_aim_sig)
-            if (moved and now - self.last_lan_sync >= 0.125) or (now - self.last_lan_sync >= 2.0):
+            white_sig = (round(self.table.white.x), round(self.table.white.y))
+            prev_pair = self.last_lan_aim_sig
+            white_moved = (prev_pair is None or prev_pair[1] != white_sig)
+            aim_moved = (prev_pair is None or prev_pair[0] != aim_sig)
+            if white_moved or (now - self.last_lan_sync >= 3.0):
                 session.send(self.table.export_lan_state())
-                self.last_lan_aim_sig = aim_sig
+                self.last_lan_aim_sig = (aim_sig, white_sig)
+                self.last_lan_sync = now
+            elif aim_moved and self.table.state == 'ready' and now - self.last_lan_sync >= 0.125:
+                session.send({
+                    'type': 'aim_sync',
+                    'aim': [round(self.table.aim[0], 4), round(self.table.aim[1], 4)],
+                    'charge': round(self.table.charge, 3),
+                    'spin': [round(self.table.spin[0], 2), round(self.table.spin[1], 2)],
+                })
+                self.last_lan_aim_sig = (aim_sig, white_sig)
                 self.last_lan_sync = now
             return
 

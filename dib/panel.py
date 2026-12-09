@@ -201,6 +201,7 @@ class MainPanel:
         'rank': {'text': '排名', 'kind': 'off'},
         'settings': {'text': '⚙ 设置(F12)', 'kind': 'ghost'},
         'felt': {'text': '台面 开', 'kind': 'ghost'},
+        'boss': {'text': '🙈 老板键(F12)', 'kind': 'soft'},
         'update': {'text': '检查更新', 'kind': 'ghost'},
     }
 
@@ -235,7 +236,8 @@ class MainPanel:
                  ('guide', '辅助线', 'toggle_guide', 'on'),
                  ('felt', '台面', 'toggle_felt', 'ghost'),
                  ('white', '白球', 'white_ball', 'ghost')),
-                (('settings', '⚙ 设置(F12)', 'open_settings', 'ghost'),
+                (('boss', '🙈 老板键(F12)', 'toggle_boss_hide', 'soft'),
+                 ('settings', '⚙ 设置', 'open_settings', 'ghost'),
                  ('rank', '排名', 'toggle_rank', 'off'),
                  ('leaderboard', '榜单', 'leaderboard', 'soft'),
                  ('update', '更新', 'check_updates', 'ghost'))):

@@ -152,6 +152,12 @@ class Hotkeys:
         self.boss_vk = int(vk)
         self.boss_mods = int(mods) & (MOD_CONTROL | MOD_ALT | MOD_SHIFT)
         self._boss_was_down = False
+        # Flush any stale LSB "pressed since last query" bit from before binding the key.
+        if self.boss_vk:
+            try:
+                win32api.GetAsyncKeyState(self.boss_vk)
+            except Exception:
+                pass
         ok = bool(user32.RegisterHotKey(self.hwnd, config.HIDE_HOTKEY_ID,
                                         self.boss_mods | MOD_NOREPEAT, self.boss_vk))
         if ok:
@@ -159,11 +165,17 @@ class Hotkeys:
         return ok
 
     def poll_fallback(self):
-        """Edge-detect the boss hotkey via GetAsyncKeyState when RegisterHotKey could not claim it."""
+        """Edge-detect the boss hotkey via GetAsyncKeyState when RegisterHotKey could not claim it.
+
+        Checks BOTH the high bit (0x8000, currently down) AND the low bit (0x0001, tapped between polls)
+        so even fast <20ms F12 taps in AI/LAN/Online/Classic modes are never missed!
+        """
         if config.HIDE_HOTKEY_ID in self.registered or not self.boss_vk:
             return
-        down = bool(win32api.GetAsyncKeyState(self.boss_vk) & 0x8000)
-        if down:
+        state = int(win32api.GetAsyncKeyState(self.boss_vk))
+        down = bool(state & 0x8000)
+        tapped = bool(state & 0x0001)
+        if down or tapped:
             ctrl = bool(win32api.GetAsyncKeyState(win32con.VK_CONTROL) & 0x8000)
             alt = bool(win32api.GetAsyncKeyState(win32con.VK_MENU) & 0x8000)
             shift = bool(win32api.GetAsyncKeyState(win32con.VK_SHIFT) & 0x8000)
@@ -172,9 +184,10 @@ class Hotkeys:
                 and alt == bool(self.boss_mods & MOD_ALT)
                 and shift == bool(self.boss_mods & MOD_SHIFT)
             )
-            down = mods_match
-        if down and not self._boss_was_down:
-            self.pending.put(config.HIDE_HOTKEY_ID)
+            if mods_match and not self._boss_was_down:
+                self.pending.put(config.HIDE_HOTKEY_ID)
+                self._boss_was_down = down
+                return
         self._boss_was_down = down
 
     def _message(self, hwnd, message, wparam, lparam):

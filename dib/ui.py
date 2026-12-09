@@ -173,6 +173,7 @@ class DesktopBilliardsApp:
         self.toolbar_mode = 'autohide' if self.settings.get('toolbar_mode') == 'autohide' else 'fixed'
         self.in_game = False
         self._poll_active = False
+        self._hotkey_poll_active = False
         self._autohide_y = None
         self._autohide_leave_since = None
         self._autohide_tucked = False
@@ -203,6 +204,7 @@ class DesktopBilliardsApp:
             'leave_or_switch': self.leave_or_switch_mode,
             'open_moyu': self.open_moyu,
             'open_settings': self.open_settings,
+            'toggle_boss_hide': self.toggle_boss_hide,
             'config_boss_key': self.open_settings,
             'set_spin': self.set_spin,
             'restart': self.restart, 'toggle_guide': self.toggle_guide, 'toggle_rank': self.toggle_rank,
@@ -692,7 +694,8 @@ class DesktopBilliardsApp:
                                 'on' if self.guide_enabled else 'off', enabled=True)
         self.panel.set_look('moyu', f'🐟摸鱼({self.fish_count})', 'gold')
         bar_tag = '顶藏' if self.toolbar_mode == 'autohide' else '固定'
-        self.panel.set_look('settings', f'⚙ 设置({bar_tag}·{self.boss_key["label"]})', 'ghost')
+        self.panel.set_look('boss', f'🙈 老板键({self.boss_key["label"]})', 'soft')
+        self.panel.set_look('settings', f'⚙ 设置({bar_tag})', 'ghost')
         self.panel.set_look('felt', '台面 开' if self.felt_enabled else '台面 关')
         self.panel.set_look('restart', '重开', 'primary' if self.in_game else 'off', enabled=self.in_game)
         if self.available_update:
@@ -1208,9 +1211,34 @@ class DesktopBilliardsApp:
             self.fail(exc)
 
     def _ensure_poll(self):
+        if not self._hotkey_poll_active and not self.closing:
+            self._hotkey_poll_active = True
+            self._poll_hotkeys()
         if not self._poll_active and not self.closing:
             self._poll_active = True
             self.poll()
+
+    def _poll_hotkeys(self):
+        """High-frequency 20ms hotkey check so F12 / custom boss key reacts instantly in ALL modes."""
+        if self.closing:
+            self._hotkey_poll_active = False
+            return
+        try:
+            self.hotkeys.poll_fallback()
+            while True:
+                try:
+                    identifier = self.hotkeys.pending.get_nowait()
+                except queue.Empty:
+                    break
+                if identifier == config.HOTKEY_ID:
+                    self.close()
+                    return
+                if identifier == config.HIDE_HOTKEY_ID:
+                    self.toggle_boss_hide()
+        except Exception:
+            pass
+        if not self.closing:
+            self.root.after(20, self._poll_hotkeys)
 
     def _pump_standby_lan(self):
         """Process room chat, stickers, roster updates, and match-start while in standby LAN lobby."""

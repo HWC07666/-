@@ -177,7 +177,7 @@ class _MiniMqttClient:
                 ack = self._recv_exact(sock, 4)
                 if len(ack) < 4 or ack[0] != 0x20 or ack[3] != 0:
                     raise OSError(f'MQTT CONNACK rejected: {ack!r}')
-                sock.settimeout(0.25)
+                sock.settimeout(0.05)
                 self._sock = sock
                 self.broker = (host, port)
                 return host, port
@@ -236,7 +236,7 @@ class _MiniMqttClient:
         if sock is None:
             raise EOFError('socket closed')
         try:
-            chunk = sock.recv(8192)
+            chunk = sock.recv(65536)
             if not chunk:
                 raise EOFError('broker closed connection')
             self._buf.extend(chunk)
@@ -349,6 +349,10 @@ class OnlineSession:
         self._match_started: bool = False
         self._threads: list[threading.Thread] = []
         self.disconnect_reason: str = ''
+        self._peer_chat_v2: bool = False
+        self._seen_chat_ids: list[str] = []
+        self._seen_chat_set: set[str] = set()
+        self._recent_self_chat: list[tuple[str, float]] = []
 
     @property
     def _topic_c2h(self) -> str:
@@ -359,8 +363,51 @@ class OnlineSession:
         return f'{TOPIC_PREFIX}/{self.room_code}/h2c'
 
     @property
+    def _topic_chat(self) -> str:
+        return f'{TOPIC_PREFIX}/{self.room_code}/chat'
+
+    @property
     def _topic_lobby(self) -> str:
         return f'{LOBBY_TOPIC_PREFIX}/{self.room_code}'
+
+    def _remember_chat_id(self, msg_id: str) -> bool:
+        """Return True if ``msg_id`` has not been seen before (dedup for 0ms local echo + direct chat)."""
+        if not msg_id:
+            return True
+        with self._state_lock:
+            if msg_id in self._seen_chat_set:
+                return False
+            self._seen_chat_set.add(msg_id)
+            self._seen_chat_ids.append(msg_id)
+            if len(self._seen_chat_ids) > 256:
+                old = self._seen_chat_ids.pop(0)
+                self._seen_chat_set.discard(old)
+        return True
+
+    def _record_local_chat_fp(self, fp: str):
+        now = time.monotonic()
+        with self._state_lock:
+            self._recent_self_chat = [(k, t) for k, t in self._recent_self_chat if now - t < 8.0]
+            self._recent_self_chat.append((fp, now))
+
+    def _consume_local_chat_fp(self, fp: str) -> bool:
+        now = time.monotonic()
+        with self._state_lock:
+            self._recent_self_chat = [(k, t) for k, t in self._recent_self_chat if now - t < 8.0]
+            for i, (k, _) in enumerate(self._recent_self_chat):
+                if k == fp:
+                    self._recent_self_chat.pop(i)
+                    return True
+        return False
+
+    def _local_sender_meta(self) -> tuple[str, str, int | None, bool]:
+        with self._state_lock:
+            cid = self.client_id
+            sender = self._members.get(cid, self.nickname)
+            avatar = self._avatars.get(cid, self.avatar)
+            seat = 0 if cid == self._seats[0] else (1 if cid == self._seats[1] else None)
+            is_spectator = seat is None
+        return sender, avatar, seat, is_spectator
 
     @property
     def connected(self) -> bool:
@@ -500,7 +547,21 @@ class OnlineSession:
         if self.role == 'host':
             self._dispatch_danmaku('host', cleaned)
             return True
-        return self.send({'type': 'danmaku', 'text': cleaned})
+        if not self._connected.is_set() or self._mqtt is None:
+            return False
+        msg_id = uuid.uuid4().hex[:10]
+        sender, avatar, seat, is_spectator = self._local_sender_meta()
+        local_msg = {
+            'type': 'danmaku', 'msg_id': msg_id, 'sender_id': self.client_id, 'sender': sender,
+            'avatar': avatar, 'seat': seat, 'text': cleaned, 'spectator': is_spectator,
+        }
+        self._remember_chat_id(msg_id)
+        # 0ms optimistic local echo so Guest never waits on internet round-trip to see their own chat!
+        self.inbox.put(local_msg)
+        if self._peer_chat_v2:
+            return self._enqueue_publish(local_msg, topic=self._topic_chat)
+        self._record_local_chat_fp(f'd:{cleaned}')
+        return self.send({'type': 'danmaku', 'text': cleaned, 'msg_id': msg_id})
 
     def send_sticker(self, sticker_id: str, fmt: str, b64: str) -> bool:
         if not sticker_id or not b64 or len(b64) > 400000:
@@ -508,7 +569,21 @@ class OnlineSession:
         if self.role == 'host':
             self._dispatch_sticker('host', sticker_id, fmt, b64)
             return True
-        return self.send({'type': 'sticker', 'sticker_id': sticker_id, 'fmt': fmt, 'b64': b64})
+        if not self._connected.is_set() or self._mqtt is None:
+            return False
+        msg_id = uuid.uuid4().hex[:10]
+        sender, avatar, seat, is_spectator = self._local_sender_meta()
+        local_msg = {
+            'type': 'sticker', 'msg_id': msg_id, 'sender_id': self.client_id, 'sender': sender,
+            'avatar': avatar, 'seat': seat, 'spectator': is_spectator,
+            'sticker_id': str(sticker_id)[:32], 'fmt': str(fmt or 'png')[:8], 'b64': str(b64),
+        }
+        self._remember_chat_id(msg_id)
+        self.inbox.put(local_msg)
+        if self._peer_chat_v2:
+            return self._enqueue_publish(local_msg, topic=self._topic_chat)
+        self._record_local_chat_fp(f's:{str(sticker_id)[:32]}')
+        return self.send({'type': 'sticker', 'sticker_id': sticker_id, 'fmt': fmt, 'b64': b64, 'msg_id': msg_id})
 
     def send_gift(self, target_seat: int, gift: str) -> bool:
         if target_seat not in (0, 1) or gift not in ('flower', 'egg'):
@@ -516,7 +591,23 @@ class OnlineSession:
         if self.role == 'host':
             self._dispatch_gift('host', int(target_seat), gift)
             return True
-        return self.send({'type': 'gift', 'target_seat': int(target_seat), 'gift': gift})
+        if not self._connected.is_set() or self._mqtt is None:
+            return False
+        msg_id = uuid.uuid4().hex[:10]
+        sender, avatar, _, _ = self._local_sender_meta()
+        with self._state_lock:
+            target_cid = self._seats[int(target_seat)]
+            target_name = self._members.get(target_cid, f'{int(target_seat) + 1}号位') if target_cid else f'{int(target_seat) + 1}号位'
+        local_msg = {
+            'type': 'gift', 'msg_id': msg_id, 'sender_id': self.client_id, 'sender': sender,
+            'avatar': avatar, 'target_seat': int(target_seat), 'target_name': target_name, 'gift': gift,
+        }
+        self._remember_chat_id(msg_id)
+        self.inbox.put(local_msg)
+        if self._peer_chat_v2:
+            return self._enqueue_publish(local_msg, topic=self._topic_chat)
+        self._record_local_chat_fp(f'g:{int(target_seat)}:{gift}')
+        return self.send({'type': 'gift', 'target_seat': int(target_seat), 'gift': gift, 'msg_id': msg_id})
 
     # -- startup -----------------------------------------------------------
     def start_host(self):
@@ -530,6 +621,7 @@ class OnlineSession:
         )
         broker = mqtt.connect(parse_relay_spec(self.relay_spec))
         mqtt.subscribe(self._topic_c2h)
+        mqtt.subscribe(self._topic_chat)
         self._mqtt = mqtt
         self.broker_label = f'{broker[0]}:{broker[1]}'
         self._publish_lobby_ad()
@@ -540,6 +632,7 @@ class OnlineSession:
         mqtt = _MiniMqttClient(f'moyu-g-{self.client_id}-{uuid.uuid4().hex[:4]}')
         broker = mqtt.connect(parse_relay_spec(self.relay_spec), timeout=min(4.0, timeout))
         mqtt.subscribe(self._topic_h2c)
+        mqtt.subscribe(self._topic_chat)
         self._mqtt = mqtt
         self.broker_label = f'{broker[0]}:{broker[1]}'
         self._connected.set()
@@ -592,34 +685,38 @@ class OnlineSession:
             self.send(msg)
             self.inbox.put(msg)
 
-    def _dispatch_danmaku(self, sender_id: str, text: str):
+    def _dispatch_danmaku(self, sender_id: str, text: str, *, msg_id: str = ''):
         with self._state_lock:
             sender = self._members.get(sender_id, '玩家')
             avatar = self._avatars.get(sender_id, DEFAULT_AVATAR)
             seat = 0 if sender_id == self._seats[0] else (1 if sender_id == self._seats[1] else None)
             is_spectator = seat is None
+        mid = msg_id or uuid.uuid4().hex[:10]
+        self._remember_chat_id(mid)
         msg = {
-            'type': 'danmaku', 'sender_id': sender_id, 'sender': sender,
+            'type': 'danmaku', 'msg_id': mid, 'sender_id': sender_id, 'sender': sender,
             'avatar': avatar, 'seat': seat, 'text': text[:60], 'spectator': is_spectator,
         }
         self.send(msg)
         self.inbox.put(msg)
 
-    def _dispatch_sticker(self, sender_id: str, sticker_id: str, fmt: str, b64: str):
+    def _dispatch_sticker(self, sender_id: str, sticker_id: str, fmt: str, b64: str, *, msg_id: str = ''):
         with self._state_lock:
             sender = self._members.get(sender_id, '玩家')
             avatar = self._avatars.get(sender_id, DEFAULT_AVATAR)
             seat = 0 if sender_id == self._seats[0] else (1 if sender_id == self._seats[1] else None)
             is_spectator = seat is None
+        mid = msg_id or uuid.uuid4().hex[:10]
+        self._remember_chat_id(mid)
         msg = {
-            'type': 'sticker', 'sender_id': sender_id, 'sender': sender,
+            'type': 'sticker', 'msg_id': mid, 'sender_id': sender_id, 'sender': sender,
             'avatar': avatar, 'seat': seat, 'spectator': is_spectator,
             'sticker_id': str(sticker_id)[:32], 'fmt': str(fmt or 'png')[:8], 'b64': str(b64),
         }
         self.send(msg)
         self.inbox.put(msg)
 
-    def _dispatch_gift(self, sender_id: str, target_seat: int, gift: str):
+    def _dispatch_gift(self, sender_id: str, target_seat: int, gift: str, *, msg_id: str = ''):
         if target_seat not in (0, 1) or gift not in ('flower', 'egg'):
             return
         with self._state_lock:
@@ -627,12 +724,68 @@ class OnlineSession:
             avatar = self._avatars.get(sender_id, DEFAULT_AVATAR)
             target_cid = self._seats[target_seat]
             target_name = self._members.get(target_cid, f'{target_seat + 1}号位') if target_cid else f'{target_seat + 1}号位'
+        mid = msg_id or uuid.uuid4().hex[:10]
+        self._remember_chat_id(mid)
         msg = {
-            'type': 'gift', 'sender_id': sender_id, 'sender': sender,
+            'type': 'gift', 'msg_id': mid, 'sender_id': sender_id, 'sender': sender,
             'avatar': avatar, 'target_seat': int(target_seat),
             'target_name': target_name, 'gift': gift,
         }
         self.send(msg)
+        self.inbox.put(msg)
+
+    def _try_reconnect(self) -> bool:
+        """Silently reconnect to the same MQTT broker up to 3 times on transient public-broker resets."""
+        old = self._mqtt
+        target = [old.broker] if (old is not None and old.broker is not None) else parse_relay_spec(self.relay_spec)
+        if old is not None:
+            old.close()
+        for attempt in range(3):
+            if self._stop.is_set():
+                return False
+            if attempt > 0 and self._stop.wait(0.8):
+                return False
+            client_id = (
+                f'moyu-h-{self.host_id}-{uuid.uuid4().hex[:4]}'
+                if self.role == 'host'
+                else f'moyu-g-{self.client_id}-{uuid.uuid4().hex[:4]}'
+            )
+            mqtt = _MiniMqttClient(
+                client_id,
+                will_topic='' if (self.role != 'host' or self.is_private) else self._topic_lobby,
+                will_payload=b'',
+                will_retain=True,
+            )
+            try:
+                mqtt.connect(target, timeout=3.5)
+                if self.role == 'host':
+                    mqtt.subscribe(self._topic_c2h)
+                else:
+                    mqtt.subscribe(self._topic_h2c)
+                mqtt.subscribe(self._topic_chat)
+                self._mqtt = mqtt
+                if self.role == 'host':
+                    self._publish_lobby_ad()
+                else:
+                    self._enqueue_publish({'type': 'hb'})
+                return True
+            except OSError:
+                mqtt.close()
+        return False
+
+    def _handle_direct_chat_message(self, msg: dict):
+        """Process a 1-hop direct chat/sticker/gift packet from ``_topic_chat`` with deduplication."""
+        kind = msg.get('type')
+        if kind not in ('danmaku', 'sticker', 'gift'):
+            return
+        mid = str(msg.get('msg_id') or '')
+        if not self._remember_chat_id(mid):
+            return
+        cid = str(msg.get('sender_id') or msg.get('_from') or '')
+        if self.role == 'host' and cid and cid != 'host':
+            with self._state_lock:
+                if cid in self._members:
+                    self._last_seen[cid] = time.monotonic()
         self.inbox.put(msg)
 
     # -- message loops -----------------------------------------------------
@@ -645,7 +798,8 @@ class OnlineSession:
                 now = time.monotonic()
                 if now - last_ping >= 14.0:
                     if not self._mqtt.ping():
-                        break
+                        if not self._try_reconnect():
+                            break
                     last_ping = now
                 if self.role == 'guest' and now - last_hb >= 6.0:
                     self._enqueue_publish({'type': 'hb'})
@@ -660,13 +814,19 @@ class OnlineSession:
                 try:
                     packets = self._mqtt.poll_messages()
                 except (EOFError, OSError):
+                    if not self._stop.is_set() and self._try_reconnect():
+                        last_ping = time.monotonic()
+                        continue
                     break
-                for _, payload in packets:
+                for topic, payload in packets:
                     try:
                         msg = json.loads(payload.decode('utf-8'))
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         continue
                     if not isinstance(msg, dict):
+                        continue
+                    if topic == self._topic_chat:
+                        self._handle_direct_chat_message(msg)
                         continue
                     if self.role == 'host':
                         cid = str(msg.get('_from') or '')
@@ -740,6 +900,7 @@ class OnlineSession:
                 'room': self.room,
                 'guide_allowed': self.guide_allowed,
                 'host_name': self.nickname,
+                'chat_v': 2,
             })
             roster = self._room_update_msg()
             self._enqueue_publish(roster)
@@ -776,18 +937,18 @@ class OnlineSession:
         if kind == 'danmaku':
             text = ' '.join(str(msg.get('text') or '').splitlines()).strip()[:60]
             if text:
-                self._dispatch_danmaku(cid, text)
+                self._dispatch_danmaku(cid, text, msg_id=str(msg.get('msg_id') or ''))
             return
         if kind == 'sticker':
             sid = str(msg.get('sticker_id') or '').strip()[:32]
             fmt = str(msg.get('fmt') or 'png').strip()[:8]
             b64 = str(msg.get('b64') or '')
             if sid and b64 and len(b64) <= 400000:
-                self._dispatch_sticker(cid, sid, fmt, b64)
+                self._dispatch_sticker(cid, sid, fmt, b64, msg_id=str(msg.get('msg_id') or ''))
             return
         if kind == 'gift':
             if msg.get('target_seat') in (0, 1) and msg.get('gift') in ('flower', 'egg'):
-                self._dispatch_gift(cid, int(msg['target_seat']), str(msg['gift']))
+                self._dispatch_gift(cid, int(msg['target_seat']), str(msg['gift']), msg_id=str(msg.get('msg_id') or ''))
             return
         tagged = dict(msg)
         tagged['_from'] = cid
@@ -804,6 +965,8 @@ class OnlineSession:
                 self.room = str(msg['room'])
             if msg.get('host_name'):
                 self.peer_name = str(msg['host_name']).strip()[:16] or self.peer_name
+            if int(msg.get('chat_v') or 0) >= 2:
+                self._peer_chat_v2 = True
             self._welcomed.set()
             self.inbox.put(msg)
             return
@@ -835,14 +998,26 @@ class OnlineSession:
             self._connected.clear()
             self.inbox.put({'type': '_disconnected', 'reason': self.disconnect_reason})
             return
+        if kind in ('danmaku', 'sticker', 'gift'):
+            mid = str(msg.get('msg_id') or '')
+            if mid and not self._remember_chat_id(mid):
+                return
+            if msg.get('sender_id') == self.client_id:
+                fp = (
+                    f'd:{msg.get("text", "")}' if kind == 'danmaku'
+                    else f's:{msg.get("sticker_id", "")}' if kind == 'sticker'
+                    else f'g:{msg.get("target_seat", "")}:{msg.get("gift", "")}'
+                )
+                if self._consume_local_chat_fp(fp):
+                    return
         self.inbox.put(msg)
 
-    # -- outbound queue (coalesced state/aim at ~35 Hz for smooth online play)
+    # -- outbound queue (instant reliable delivery + throttled state/aim) --
     def _writer_loop(self):
         last_high_freq = 0.0
         while not self._stop.is_set():
-            reliable: list[bytes] = []
-            latest: list[bytes] = []
+            reliable: list[tuple[str, bytes]] = []
+            latest: list[tuple[str, bytes]] = []
             with self._out_cond:
                 while not self._stop.is_set() and not self._out_reliable and not self._out_latest:
                     self._out_cond.wait(0.2)
@@ -852,22 +1027,24 @@ class OnlineSession:
                     reliable.extend(self._out_reliable)
                     self._out_reliable.clear()
                 now = time.monotonic()
-                if self._out_latest and now - last_high_freq >= (1 / 10):
+                if self._out_latest and now - last_high_freq >= (1 / 12):
                     latest.extend(self._out_latest.values())
                     self._out_latest.clear()
                     last_high_freq = now
-            topic = self._topic_h2c if self.role == 'host' else self._topic_c2h
+                elif not reliable and self._out_latest:
+                    # Wait on condition so urgent reliable chat/shoot wakes immediately (<0.1ms)!
+                    wait_s = max(0.002, (1 / 12) - (now - last_high_freq))
+                    self._out_cond.wait(wait_s)
+                    continue
             mqtt = self._mqtt
             if mqtt is None:
                 continue
-            for payload in reliable:
+            for topic, payload in reliable:
                 mqtt.publish(topic, payload)
-            for payload in latest:
+            for topic, payload in latest:
                 mqtt.publish(topic, payload)
-            if not reliable and not latest:
-                self._stop.wait(0.015)
 
-    def _enqueue_publish(self, message: dict) -> bool:
+    def _enqueue_publish(self, message: dict, *, topic: str | None = None) -> bool:
         if self._stop.is_set() or self._mqtt is None:
             return False
         tagged = dict(message)
@@ -876,13 +1053,14 @@ class OnlineSession:
             tagged['_from'] = self.client_id
         data = json.dumps(tagged, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
         kind = tagged.get('type')
+        dest_topic = topic or (self._topic_h2c if self.role == 'host' else self._topic_c2h)
         with self._out_cond:
-            if not force_reliable and kind in ('state', 'aim'):
-                self._out_latest[kind] = data
+            if not force_reliable and kind in ('state', 'aim', 'aim_sync'):
+                self._out_latest[kind] = (dest_topic, data)
             else:
                 if len(self._out_reliable) > 128:
                     self._out_reliable = self._out_reliable[-64:]
-                self._out_reliable.append(data)
+                self._out_reliable.append((dest_topic, data))
             self._out_cond.notify()
         return True
 
